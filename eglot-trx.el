@@ -99,7 +99,7 @@ extension stops being active.")
   (init-options nil :documentation
                 "Function of one argument, a server about to be
 initialized, returning a plist of initializationOptions to send it, or
-nil.  Options the user configured take precedence.")
+nil.  Merged recursively; values the user configured take precedence.")
   (client-capabilities nil :documentation
                        "Function of one argument, a server about to be
 initialized, returning a plist of client capabilities to advertise in
@@ -132,7 +132,9 @@ PROPS is a plist; all values are evaluated:
                or nil.  Called for servers of the modes the extension
                is enabled for, before the server's name or
                capabilities are known (see `eglot-trx-server-command-p').
-               Options the user configured win.
+               Nested plists are merged recursively with the user's
+               options and other extensions'; where both set the same
+               value, the user's (then the earlier extension's) wins.
   :client-capabilities
                function of a server returning a plist of client
                capabilities to advertise in addition to Eglot's, or
@@ -284,18 +286,37 @@ known.  Matches PROGRAM anywhere in the command, so wrappers such as
 ;;;; Initialization options and client capabilities
 
 (defun eglot-trx--merge-init-options (base extra)
-  "Merge plist EXTRA into the initializationOptions BASE.
-Keys already in BASE are kept.  BASE may be a plist or Eglot's empty
-JSON object; a non-empty hash table is returned unchanged."
-  (cond ((null extra) base)
-        ((and (hash-table-p base) (zerop (hash-table-count base))) extra)
-        ((listp base)
-         (let ((result (copy-sequence base)))
-           (cl-loop for (k v) on extra by #'cddr
-                    unless (plist-member result k)
-                    do (setq result (plist-put result k v)))
-           result))
-        (t base)))
+  "Merge plist EXTRA into the initializationOptions BASE, recursively.
+Where both have a plist for a key, the plists are merged; otherwise
+BASE's value is kept, so values already present win.  This lets
+several extensions, and the user, each contribute keys to the same
+nested object (e.g. jdtls's extendedClientCapabilities).  BASE may be
+a plist or Eglot's empty JSON object, at any level; an empty JSON
+object is replaced by EXTRA, and a non-empty hash table is kept
+unchanged."
+  (cl-flet ((plistp (x) (and (consp x) (keywordp (car x)))))
+    (cond ((null extra) base)
+          ((null base) extra)
+          ((and (hash-table-p base) (zerop (hash-table-count base))) extra)
+          ((and (plistp base) (plistp extra))
+           (let ((result (copy-sequence base)))
+             (cl-loop for (k v) on extra by #'cddr
+                      for probe = (plist-member result k)
+                      ;; A value explicitly present in BASE, even nil
+                      ;; or :json-false, is kept unless both are
+                      ;; objects to merge.
+                      do (setq result
+                               (plist-put result k
+                                          (if probe
+                                              (let ((old (cadr probe)))
+                                                (if (or (plistp old)
+                                                        (hash-table-p old))
+                                                    (eglot-trx--merge-init-options
+                                                     old v)
+                                                  old))
+                                            v))))
+             result))
+          (t base))))
 
 (defun eglot-trx--merge-capabilities (base extra)
   "Merge the capabilities plist EXTRA into BASE, recursively.

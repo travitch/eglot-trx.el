@@ -139,9 +139,35 @@ plist and its major modes."
   (should (equal (eglot-trx--merge-init-options '(:a 0 :b 2) '(:a 1 :c 3))
                  '(:a 0 :b 2 :c 3)))
   (should (equal (eglot-trx--merge-init-options '(:a 0) nil) '(:a 0)))
+  (should (equal (eglot-trx--merge-init-options nil '(:a 1)) '(:a 1)))
   (let ((h (make-hash-table)))
     (puthash "x" 1 h)
     (should (eq (eglot-trx--merge-init-options h '(:a 1)) h))))
+
+(ert-deftest eglot-trx-test-merge-init-options-nested ()
+  ;; Nested objects from different sources combine.
+  (should (equal (eglot-trx--merge-init-options
+                  '(:ext (:a t) :settings (:java (:x 1)))
+                  '(:ext (:b t) :settings (:java (:y 2)) :bundles []))
+                 '(:ext (:a t :b t) :settings (:java (:x 1 :y 2))
+                   :bundles [])))
+  ;; BASE wins on conflicting leaves, including explicit nil/false.
+  (should (equal (eglot-trx--merge-init-options
+                  '(:ext (:a :json-false :b nil)) '(:ext (:a t :b t :c t)))
+                 '(:ext (:a :json-false :b nil :c t))))
+  ;; A non-object in BASE is not replaced by an object, or vice versa.
+  (should (equal (eglot-trx--merge-init-options '(:a 1) '(:a (:b 2)))
+                 '(:a 1)))
+  (should (equal (eglot-trx--merge-init-options '(:a (:b 2)) '(:a 1))
+                 '(:a (:b 2))))
+  ;; Nested empty JSON objects are filled in.
+  (should (equal (eglot-trx--merge-init-options
+                  `(:a ,(make-hash-table)) '(:a (:b 2)))
+                 '(:a (:b 2))))
+  ;; Arguments are not modified.
+  (let ((base (list :ext (list :a t))))
+    (eglot-trx--merge-init-options base '(:ext (:b t)))
+    (should (equal base '(:ext (:a t))))))
 
 (ert-deftest eglot-trx-test-server-command-p ()
   (cl-letf (((symbol-function 'jsonrpc--process) (lambda (_) 'proc))

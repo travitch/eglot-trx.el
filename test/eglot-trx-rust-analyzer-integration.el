@@ -266,5 +266,73 @@ the copy and delete it."
                       '("1 implementation")))
              30))))
 
+;;;; Documentation view
+
+(defvar devdocs-data-dir)
+
+(defun eglot-trx-ra-itest--docview-text ()
+  "Return the text of the following documentation view, or \"\"."
+  (if-let* ((buffer (get-buffer "*eglot-trx-docs*")))
+      (with-current-buffer buffer
+        (buffer-substring-no-properties (point-min) (point-max)))
+    ""))
+
+(ert-deftest eglot-trx-ra-itest-docview ()
+  "The documentation view shows hover, rustdoc and DevDocs sections."
+  (eglot-trx-ra-itest--with-project dir
+    (let ((devdocs-data-dir (expand-file-name "devdocs"
+                                              eglot-trx-ra-itest--fixtures))
+          (eglot-trx-docview-network nil)
+          (eglot-trx-docview-display 'side-window)
+          ;; The mode may be a stand-in for rust-ts-mode.
+          (eglot-trx-docview-sources-alist
+           `((,major-mode lsp-hover docs-rs devdocs)))
+          (eglot-trx-docview-devdocs-alist
+           `((,major-mode "\\`rust\\'"))))
+      (unwind-protect
+          (progn
+            (search-forward "HashMap::new")
+            (backward-char 1)
+            (eglot-trx-docview-display)
+            (should (eglot-trx-ra-itest--wait
+                     (lambda ()
+                       (string-search "std::collections::hash_map::HashMap::new"
+                                      (eglot-trx-ra-itest--docview-text)))
+                     30))
+            (let ((text (eglot-trx-ra-itest--docview-text))
+                  (subject (eglot-trx-docview--view-subject
+                            eglot-trx-docview--following)))
+              ;; rust-analyzer's hover.
+              (should (string-prefix-p "Hover\n" text))
+              (should (string-search "Creates an empty" text))
+              ;; The subject, from externalDocs.
+              (should (equal (plist-get subject :crate) "std"))
+              (should (member "HashMap::new" (plist-get subject :names)))
+              ;; DevDocs, from the fixture documents.
+              (should (string-search "\nDevDocs\n" text))
+              ;; The rustdoc page, offline only if rustup installed it.
+              (when-let* ((local (plist-get (plist-get subject :external-docs)
+                                            :local)))
+                (when (file-exists-p (eglot-uri-to-path
+                                      (eglot-trx-docview--strip-fragment
+                                       local)))
+                  (should (eglot-trx-ra-itest--wait
+                           (lambda ()
+                             (string-search "\nRust documentation\nlocal"
+                                            (eglot-trx-ra-itest--docview-text)))
+                           10)))))
+            ;; Following point, to an item of the crate.
+            (goto-char (point-min))
+            (search-forward "fn longest")
+            (backward-char 2)
+            (run-hooks 'post-command-hook)
+            (should (eglot-trx-ra-itest--wait
+                     (lambda ()
+                       (string-search "longest"
+                                      (eglot-trx-ra-itest--docview-text)))
+                     30)))
+        (when-let* ((buffer (get-buffer "*eglot-trx-docs*")))
+          (kill-buffer buffer))))))
+
 (provide 'eglot-trx-rust-analyzer-integration)
 ;;; eglot-trx-rust-analyzer-integration.el ends here

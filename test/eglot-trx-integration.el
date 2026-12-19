@@ -233,5 +233,39 @@ buffers in the copy and delete it."
                        (ensure-list (get-text-property pos 'face))))
                30)))))
 
+;;;; Documentation view
+
+(defvar devdocs-data-dir)
+
+(ert-deftest eglot-trx-itest-docview ()
+  "The documentation view shows ty's hover and DevDocs for os.path.join."
+  (eglot-trx-itest--with-project dir
+    (let ((devdocs-data-dir (expand-file-name "devdocs"
+                                              eglot-trx-itest--fixtures))
+          (eglot-trx-docview-network nil)
+          (eglot-trx-docview-display 'side-window))
+      (unwind-protect
+          (progn
+            (goto-char (point-max))
+            (insert "\nos.path.join('a', 'b')\n")
+            (search-backward "join")
+            (eglot-trx-docview-display)
+            (should (eglot-trx-itest--wait
+                     (lambda ()
+                       (with-current-buffer "*eglot-trx-docs*"
+                         (save-excursion
+                           (goto-char (point-min))
+                           (and (search-forward "Hover\n" nil t)
+                                (search-forward "Join one or more path"
+                                                nil t)))))
+                     30))
+            (let ((subject (eglot-trx-docview--view-subject
+                            eglot-trx-docview--following)))
+              (should (equal (car (plist-get subject :names)) "os.path.join"))
+              (should (plist-get subject :hover))
+              (should (plist-get subject :definitions))))
+        (when-let* ((buffer (get-buffer "*eglot-trx-docs*")))
+          (kill-buffer buffer))))))
+
 (provide 'eglot-trx-integration)
 ;;; eglot-trx-integration.el ends here

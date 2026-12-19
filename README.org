@@ -18,11 +18,11 @@ Requires Emacs 31.1 and Eglot 1.24 or later.
   :config
   (eglot-trx-enable 'python-base-mode   ; covers python-mode and python-ts-mode
     'folding 'selection-range 'will-rename
-    'workspace-diagnostics 'diagnostic-docs
+    'workspace-diagnostics 'diagnostic-docs 'docview
     'ty/semantic-tokens 'ty/debug-info 'ty/workspace-diagnostics)
   (eglot-trx-enable '(c-ts-mode c++-ts-mode) 'folding 'selection-range)
   (eglot-trx-enable '(rust-mode rust-ts-mode)
-    'folding 'selection-range 'will-rename 'diagnostic-refresh 'code-lens
+    'folding 'selection-range 'will-rename 'diagnostic-refresh 'code-lens 'docview
     'rust-analyzer/code-lens 'rust-analyzer/semantic-tokens 'rust-analyzer/commands
     'rust-analyzer/debug 'rust-analyzer/runnables 'rust-analyzer/server-status)
   (keymap-set eglot-mode-map "C-c e t" 'eglot-trx-command-map)
@@ -48,6 +48,7 @@ and why any that aren't are inactive.
 | ~diagnostic-docs~       | Diagnostic =codeDescription=               | ~eglot-trx-browse-diagnostic-docs~                               |
 | ~diagnostic-refresh~    | =workspace/diagnostic/refresh=             |                                                                  |
 | ~code-lens~             | =textDocument/codeLens=                    | Click a lens, or ~eglot-trx-code-lens-execute~ on its line       |
+| ~docview~               | Hover, definition, and more                | ~eglot-trx-docview-toggle~; see [[*Documentation view][Documentation view]]             |
 
 - *folding*: makes ~hs-minor-mode~ fold the server's ranges instead of what
   the major mode would fold. Turn on hideshow as usual (e.g.
@@ -87,6 +88,105 @@ and why any that aren't are inactive.
   ignores these requests; with this extension the diagnostics of open buffers
   are requested again, and those of unopened files too if
   ~workspace-diagnostics~ is in use.
+
+* Documentation view
+
+A buffer showing the documentation of the symbol at point, gathered from
+several sources, each in its own section:
+
+| Source      | Where it comes from                                                                        |
+|-------------+--------------------------------------------------------------------------------------------|
+| ~lsp-hover~ | The language server's hover                                                                |
+| ~devdocs~   | Documents installed with the [[https://github.com/astoff/devdocs.el][devdocs]] package (~M-x devdocs-install~), offline   |
+| ~docs-rs~   | Rust: the item's rustdoc page on docs.rs or doc.rust-lang.org, or its local copy (rust-analyzer) |
+| ~pypi~      | Python: the PyPI page of the installed package that defines the symbol                     |
+
+=C-c e t v= (~eglot-trx-docview-toggle~) shows and hides the view. While it is
+shown it follows point: moving to another symbol updates it, moving within a
+symbol or off symbols doesn't. Each section is fetched asynchronously, after
+point has rested for a moment, and updates independently; until it does, the
+previous documentation stays, dimmed if the new one is late. Fetched pages are
+cached (see /Caching/ below).
+
+The ~docview~ extension turns on ~eglot-trx-docview-mode~ in Eglot buffers, so
+the view follows point there; the toggle command also works in any other
+buffer, with the sources that need no server.
+
+*Display.* ~eglot-trx-docview-display~ is ~side-window~ (the default; see
+~eglot-trx-docview-display-buffer-action~) or ~posframe~, which needs the
+[[https://github.com/tumashu/posframe][posframe]] package and a graphical frame. The posframe appears at point,
+showing only while point is on a documented symbol, or, if
+~eglot-trx-docview-posframe-poshandler~ is set (e.g. to
+~posframe-poshandler-frame-top-right-corner~), at a fixed place. Its size is
+bounded by ~eglot-trx-docview-posframe-max-width~ and ~-max-height~.
+
+*Pinning.* =C-c e t V= (~eglot-trx-docview-pin~) pins the view: it keeps
+showing that symbol, still updated when the buffer is edited, in a side window
+of its own; the next toggle shows a new view following point. A pinned posframe
+is moved to a window. In a view:
+
+| Key   | Command                                                      |
+|-------+--------------------------------------------------------------|
+| =p=   | Pin the following view, or make a pinned view follow point   |
+| =P=   | Open another pinned view, at this view's symbol              |
+| =u=   | Make this pinned view follow point (closes it if one does)   |
+| =g=   | Fetch and render everything again                            |
+| =RET= | Go to the view's symbol                                      |
+| =TAB= | Next link                                                    |
+
+*Sources per mode.* ~eglot-trx-docview-sources-alist~ maps major modes to
+sources. By default Rust buffers show ~lsp-hover~, ~docs-rs~ and ~devdocs~,
+Python buffers ~lsp-hover~, ~devdocs~ and ~pypi~, and other buffers ~lsp-hover~
+and ~devdocs~. Sections are ordered by source: hover, Rust documentation,
+DevDocs, PyPI.
+
+Notes:
+
+- *Which symbol*: the view resolves a /subject/ for the symbol once,
+  asynchronously, and the sources share it: the symbol's name, the server's
+  hover and definition, and whatever language backends add. With
+  rust-analyzer, the item's documentation URLs (=experimental/externalDocs=)
+  give its crate and qualified names (=std::collections::HashMap::new=,
+  =HashMap::new=). In Python buffers, the dotted expression at point
+  (=os.path.join=), with import aliases resolved (=np.array= after =import
+  numpy as np=), and the module of the definition; if the definition is under
+  =site-packages=, the package's distribution and version are read from its
+  =dist-info= directory.
+- *devdocs*: the documents searched are those of ~devdocs-current-docs~ if it
+  is set, else the installed ones matching ~eglot-trx-docview-devdocs-alist~
+  for the mode (=python~3.14= for Python, newest version first). The view
+  reads the documents in ~devdocs-data-dir~ directly, so devdocs.el is only
+  needed to install them. Qualified names match entries ending with them;
+  an unqualified name only an entry that is the only one ending with it. Only
+  the part of the page about the symbol is shown.
+- *docs-rs*: with ~eglot-trx-docview-rust-prefer-local~ (the default), local
+  documentation is used when it exists: rustup installs the standard library's
+  (=rustup component add rust-docs=), and =cargo doc= your dependencies'.
+  Otherwise the page is fetched from the web.
+- *pypi*: shows the package's summary, links and description (its README; set
+  ~eglot-trx-docview-pypi-description~ to nil to leave it out). Nothing is
+  shown for the standard library or project files.
+- *Caching*: fetched pages are kept for ~eglot-trx-docview-cache-ttl~ seconds
+  (an hour), and failed fetches (a package not on PyPI, no network) are not
+  retried for ~eglot-trx-docview-failure-ttl~ seconds (an hour too); =M-x
+  eglot-trx-docview-clear-cache= forgets both. The cache is an SQLite database,
+  ~eglot-trx-docview-cache-file~, if Emacs has SQLite support, so it persists
+  across sessions and is shared by concurrent Emacs processes; otherwise it is
+  in memory. ~eglot-trx-docview-cache-backend~ chooses explicitly. Cached
+  pages are used even when the network is off. Several requests for a page
+  being fetched share the fetch, which is aborted only if all of them are
+  cancelled. Local files are read directly, never cached.
+- *Network*: set ~eglot-trx-docview-network~ to nil to never fetch anything;
+  ~docs-rs~ then only uses local documentation, and ~pypi~ shows nothing.
+- *Writing sources*: ~eglot-trx-docview-define-source~ defines a source by a
+  request function, which gets the subject and a callback and returns a
+  canceller, and a render function. ~eglot-trx-docview-subject-functions~ lets
+  a backend add to the subject. ~eglot-trx-docview-fetch~,
+  ~eglot-trx-docview-render-html~ and ~eglot-trx-docview-anchor-block~ help
+  with fetching and rendering web documentation. =eglot-trx-cache.el=
+  provides the caches: ~eglot-trx-cache-create~ returns an in-memory or SQLite
+  cache, used with ~eglot-trx-cache-get~, ~-put~ (with a time to live),
+  ~-remove~, ~-purge~ and ~-clear~.
 
 * Language-specific extensions
 

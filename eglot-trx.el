@@ -28,7 +28,7 @@
 ;; eglot-trx adds support for LSP features that Eglot does not use
 ;; itself (folding ranges, selection ranges, file-rename refactoring,
 ;; workspace diagnostics, diagnostic documentation links, code
-;; lenses, ...) plus
+;; lenses, ...), a documentation viewer (`docview'), plus
 ;; language-server-specific extras.
 ;;
 ;; Nothing happens until you enable extensions for some major modes:
@@ -564,6 +564,8 @@ Not bound by default; bind it to a prefix, e.g.
   "w" #'eglot-trx-workspace-diagnostics
   "d" #'eglot-trx-browse-diagnostic-docs
   "l" #'eglot-trx-code-lens-execute
+  "v" #'eglot-trx-docview-toggle
+  "V" #'eglot-trx-docview-pin
   "?" #'eglot-trx-status)
 (fset 'eglot-trx-command-map eglot-trx-command-map)
 
@@ -576,5 +578,6 @@ Not bound by default; bind it to a prefix, e.g.
 (require 'eglot-trx-rename)
 (require 'eglot-trx-diagnostics)
 (require 'eglot-trx-code-lens)
+(require 'eglot-trx-docview)
 
 ;;; eglot-trx.el ends here

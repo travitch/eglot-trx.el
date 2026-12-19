@@ -1,0 +1,124 @@
+#+TITLE: eglot-trx
+
+Unobtrusive extensions for [[https://github.com/joaotavora/eglot][Eglot]]. They add support for LSP features that
+Eglot doesn't use on its own, plus extras for specific language servers.
+
+Nothing changes until you enable extensions for some major modes. An enabled
+extension only turns on in a buffer whose server advertises the capability it
+needs (and respects ~eglot-ignored-server-capabilities~).
+
+* Setup
+
+Requires Emacs 31.1 and Eglot 1.24 or later.
+
+#+begin_src emacs-lisp
+(use-package eglot-trx
+  :ensure (:host github :repo "travitch/eglot-trx.el")
+  :after eglot
+  :config
+  (eglot-trx-enable 'python-base-mode   ; covers python-mode and python-ts-mode
+    'folding 'selection-range 'will-rename
+    'workspace-diagnostics 'diagnostic-docs
+    'ty/semantic-tokens 'ty/debug-info 'ty/workspace-diagnostics)
+  (eglot-trx-enable '(c-ts-mode c++-ts-mode) 'folding 'selection-range)
+  (keymap-set eglot-mode-map "C-c e t" 'eglot-trx-command-map))
+#+end_src
+
+~eglot-trx-enable~ takes a major mode, a list of major modes, or ~t~ (meaning
+every mode), followed by extension names. Derived modes are included.
+Misspelled extension names signal an error at startup. The resulting
+configuration is stored in the customizable variable ~eglot-trx-extensions~.
+
+=M-x eglot-trx-status= shows which extensions are active in the current buffer,
+and why any that aren't are inactive.
+
+* Generic extensions
+
+| Extension               | LSP feature                                | Commands                                                         |
+|-------------------------+--------------------------------------------+------------------------------------------------------------------|
+| ~folding~               | =textDocument/foldingRange=                | Hideshow's: ~hs-toggle-hiding~, ~hs-hide-all~, ~hs-hide-level~, ... |
+| ~selection-range~       | =textDocument/selectionRange=              | ~eglot-trx-expand-region~, ~eglot-trx-contract-region~           |
+| ~will-rename~           | =workspace/willRenameFiles=, =didRenameFiles= | ~eglot-trx-rename-file~ (Dired and Wdired renames work too)       |
+| ~workspace-diagnostics~ | =workspace/diagnostic=                     | ~eglot-trx-workspace-diagnostics~                                |
+| ~diagnostic-docs~       | Diagnostic =codeDescription=               | ~eglot-trx-browse-diagnostic-docs~                               |
+
+- *folding*: makes ~hs-minor-mode~ fold the server's ranges instead of what
+  the major mode would fold. Turn on hideshow as usual (e.g.
+  ~(add-hook 'python-base-mode-hook #'hs-minor-mode)~). It doesn't matter
+  whether it starts before or after Eglot connects. All of hideshow works:
+  isearch, ~hs-hide-level~, and the fringe or margin indicators
+  (~hs-show-indicators~). Ranges of kind =comment= are treated as hideshow
+  comments, so ~hs-hide-comments-when-hiding-all~ applies to them. The first
+  line of a range stays visible, unless the server gives character positions
+  (as servers for brace languages usually do, giving =f() {...}=). The ranges
+  are requested asynchronously after each change Eglot sends the server.
+  When Eglot stops managing the buffer, hideshow goes back to the major mode's
+  own folding.
+- *selection-range*: with ~repeat-mode~, keep pressing === or =-= after the
+  first expansion.
+- *will-rename*: before a file or directory is renamed, the server is asked
+  for edits (e.g. updating imports of a renamed module). These are applied like
+  any Eglot edit, so ~eglot-confirm-server-edits~ applies. Set
+  ~eglot-trx-rename-advise-dired~ to nil to only use ~eglot-trx-rename-file~.
+- *workspace-diagnostics*: diagnostics for project files that aren't open are
+  added to ~flymake-show-project-diagnostics~. Set
+  ~eglot-trx-workspace-diagnostics-on-save~ to refresh them on every save.
+- *diagnostic-docs*: Eglot doesn't tell servers it supports
+  diagnostic documentation links. This extension does, and the command opens
+  the link (e.g. https://ty.dev/rules#unresolved-reference).
+
+* Language-specific extensions
+
+Their names are prefixed with the server name, and they are defined in
+=eglot-trx-SERVER.el=, which is loaded on demand.
+
+** ty
+
+| Extension            | Effect                                                                                             |
+|----------------------+----------------------------------------------------------------------------------------------------|
+| ~ty/semantic-tokens~ | Fontifies ty's non-standard token types: =self=, =cls=, built-in constants and escape sequences. |
+| ~ty/workspace-diagnostics~ | Starts ty with =diagnosticMode= set to ="workspace"=, as ~workspace-diagnostics~ needs.             |
+| ~ty/debug-info~      | ~eglot-trx-ty-debug-info~ shows ty's settings, workspaces and open files.                          |
+
+The faces are ~eglot-trx-ty-self-parameter~, ~eglot-trx-ty-cls-parameter~,
+~eglot-trx-ty-builtin-constant~ and ~eglot-trx-ty-escape-sequence~.
+
+By default ty only checks open files, and it never answers workspace
+diagnostic requests. Enable ~ty/workspace-diagnostics~ together with
+~workspace-diagnostics~: it sends ~(:diagnosticMode "workspace")~ in ty's
+=initializationOptions= when the server starts, so restart a running server
+(=M-x eglot-reconnect=) for it to take effect. A =:diagnosticMode= you set
+yourself in =:initializationOptions= in ~eglot-server-programs~ takes
+precedence. ty is recognized by its command line, so wrappers like =uvx ty
+server= work too.
+
+* Writing extensions
+
+#+begin_src emacs-lisp
+(eglot-trx-define-extension myserver/thing
+  "One-line description shown by `eglot-trx-status'."
+  :servers '("myserver")            ; serverInfo names; omit for any server
+  :capability '(:someProvider)      ; capability path required to activate
+  :setup #'my-global-setup          ; once, when first enabled
+  :teardown #'my-global-teardown    ; when `eglot-trx-mode' is turned off
+  :enable #'my-buffer-enable        ; in each buffer where it activates
+  :disable #'my-buffer-disable      ; in each buffer where it deactivates
+  :init-options #'my-init-options)  ; (lambda (server) PLIST) merged into
+                                    ; initializationOptions at startup
+#+end_src
+
+~:init-options~ functions run before the server has said who it is, so they
+should check the server's identity with ~eglot-trx-server-command-p~.
+
+A server-specific extension named =SERVER/NAME= should be defined in
+=eglot-trx-SERVER.el=, which ends with ~(provide 'eglot-trx-SERVER)~. Commands
+should call ~(eglot-trx-require-active 'NAME)~ first. Extensions that act on files
+rather than buffers can use ~eglot-trx-enabled-for-server-p~.
+
+* Development
+
+#+begin_src sh
+make deps              # once: install package-lint
+make all               # compile, checkdoc, package-lint, unit tests
+make test-integration  # against a real ty (skipped if not installed)
+#+end_src

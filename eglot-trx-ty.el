@@ -75,42 +75,16 @@
   '(("escapeSequence" . eglot-trx-ty-escape-sequence))
   "Semantic token modifiers of ty unknown to Eglot, with their faces.")
 
-(defvar eglot-trx-ty--added nil
-  "Alist of (VARIABLE . VALUES) added by `eglot-trx-ty--semtok-setup'.")
-
-(defun eglot-trx-ty--semtok-setup ()
-  "Add ty's token types and modifiers to Eglot's lists."
-  (pcase-dolist (`(,var . ,vals)
-                 `((eglot-semantic-token-types . ,eglot-trx-ty--token-types)
-                   (eglot-semantic-token-modifiers
-                    . ,eglot-trx-ty--token-modifiers)))
-    (pcase-dolist (`(,v . ,face) vals)
-      ;; Eglot paints a token named NAME with face `eglot-semantic-NAME'.
-      (put (intern (concat "eglot-semantic-" v)) 'face-alias face)
-      (unless (member v (symbol-value var))
-        (set var (append (symbol-value var) (list v)))
-        (push v (alist-get var eglot-trx-ty--added))))))
-
-(defun eglot-trx-ty--semtok-teardown ()
-  "Undo `eglot-trx-ty--semtok-setup'."
-  (pcase-dolist (`(,var . ,vals) eglot-trx-ty--added)
-    (set var (cl-set-difference (symbol-value var) vals :test #'equal)))
-  (setq eglot-trx-ty--added nil))
-
-(defun eglot-trx-ty--semtok-enable ()
-  "Refontify, discarding token decodings cached before setup."
-  (when-let* ((server (eglot-current-server)))
-    (clrhash (slot-value server 'semtok-cache)))
-  (when (bound-and-true-p eglot-semantic-tokens-mode)
-    (font-lock-flush)))
-
 (eglot-trx-define-extension ty/semantic-tokens
   "Fontify ty's extra semantic token types (self, cls, builtins...)."
   :servers '("ty")
   :capability '(:semanticTokensProvider)
-  :setup #'eglot-trx-ty--semtok-setup
-  :teardown #'eglot-trx-ty--semtok-teardown
-  :enable #'eglot-trx-ty--semtok-enable)
+  :setup (lambda ()
+           (eglot-trx-add-semtok 'ty/semantic-tokens
+                                 eglot-trx-ty--token-types
+                                 eglot-trx-ty--token-modifiers))
+  :teardown (lambda () (eglot-trx-remove-semtok 'ty/semantic-tokens))
+  :enable #'eglot-trx-semtok-refontify)
 
 ;;;; ty/workspace-diagnostics
 

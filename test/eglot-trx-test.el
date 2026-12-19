@@ -10,6 +10,8 @@
 (require 'ert)
 (require 'eglot-trx)
 (require 'eglot-trx-ty)
+(require 'eglot-trx-rust-analyzer)
+(require 'eglot-trx-zuban)
 (require 'python)  ; For the derived-mode relationships of python-ts-mode.
 
 (defmacro eglot-trx-test--with-config (config &rest body)
@@ -50,8 +52,13 @@ plist and its major modes."
 
 (ert-deftest eglot-trx-test-builtin-extensions-registered ()
   (dolist (name '(folding selection-range will-rename workspace-diagnostics
-                          diagnostic-docs ty/semantic-tokens ty/debug-info
-                          ty/workspace-diagnostics))
+                          diagnostic-docs diagnostic-refresh code-lens
+                          ty/semantic-tokens ty/debug-info
+                          ty/workspace-diagnostics
+                          zuban/workspace-diagnostics zuban/status
+                          rust-analyzer/semantic-tokens rust-analyzer/commands
+                          rust-analyzer/debug rust-analyzer/runnables
+                          rust-analyzer/server-status rust-analyzer/code-lens))
     (should (eglot-trx-extension-p (eglot-trx--extension name)))))
 
 (ert-deftest eglot-trx-test-mode-matching ()
@@ -421,21 +428,380 @@ the server had answered."
       (should (eq (alist-get 'eglot-lsp-diag (flymake-diagnostic-data d))
                   diag)))))
 
+(ert-deftest eglot-trx-test-diagnostic-refresh ()
+  (eglot-trx-test--with-config '((python-base-mode diagnostic-refresh))
+    (eglot-trx-mode 1)
+    (eglot-trx-test--with-server ("ty" '(:diagnosticProvider (:identifier "x"))
+                                  '(python-mode))
+      (let ((eglot-trx-diagnostics--refresh-timers nil)
+            pulled)
+        ;; Refreshes are coalesced into one delayed pull.
+        (should-not (eglot-handle-request 'srv 'workspace/diagnostic/refresh))
+        (eglot-handle-request 'srv 'workspace/diagnostic/refresh)
+        (should (= 1 (length eglot-trx-diagnostics--refresh-timers)))
+        (cancel-timer (cdar eglot-trx-diagnostics--refresh-timers))
+        (with-temp-buffer
+          (let ((buf (current-buffer)))
+            (setq-local eglot--flymake-report-fn #'ignore)
+            (cl-letf (((symbol-function 'jsonrpc-running-p) (lambda (_) t))
+                      ((symbol-function 'eglot--managed-buffers)
+                       (lambda (_) (list buf)))
+                      ((symbol-function 'eglot--flymake-pull)
+                       (lambda () (push (current-buffer) pulled))))
+              (eglot-trx-diagnostics--pull 'srv))))
+        (should (= 1 (length pulled)))
+        (should-not eglot-trx-diagnostics--refresh-timers)))))
+
+;;;; Client capabilities
+
+(defmacro eglot-trx-test--with-fake-server (var &rest body)
+  "Run BODY with VAR bound to an unconnected Eglot server object.
+It is enough for `eglot-client-capabilities'."
+  (declare (indent 1) (debug t))
+  `(let ((proc (make-pipe-process :name "eglot-trx-test" :noquery t)))
+     (unwind-protect
+         (let ((,var (make-instance 'eglot-lsp-server :process proc)))
+           (oset ,var project '(transient . "/tmp/"))
+           ,@body)
+       (delete-process proc))))
+
+(ert-deftest eglot-trx-test-merge-capabilities ()
+  (should (equal (eglot-trx--merge-capabilities
+                  '(:a (:b 1 :c 2) :d t) '(:a (:c 3 :e 4) :f (:g t)))
+                 '(:a (:b 1 :c 3 :e 4) :d t :f (:g t))))
+  (should (equal (eglot-trx--merge-capabilities
+                  `(:experimental ,(make-hash-table)) '(:experimental (:x t)))
+                 '(:experimental (:x t))))
+  (should (equal (eglot-trx--merge-capabilities '(:a :json-false) '(:a t))
+                 '(:a t)))
+  (should (equal (eglot-trx--merge-capabilities '(:a 1) nil) '(:a 1))))
+
+(ert-deftest eglot-trx-test-client-capabilities-method ()
+  (eglot-trx-test--with-config
+      '((python-base-mode diagnostic-docs diagnostic-refresh))
+    (eglot-trx-mode 1)
+    (cl-letf (((symbol-function 'eglot--major-modes)
+               (lambda (_) '(python-ts-mode))))
+      (eglot-trx-test--with-fake-server srv
+        (let ((caps (eglot-client-capabilities srv)))
+          (should (eq t (thread-first caps
+                                      (plist-get :textDocument)
+                                      (plist-get :publishDiagnostics)
+                                      (plist-get :codeDescriptionSupport))))
+          ;; Eglot's own capabilities are kept.
+          (should (thread-first caps
+                                (plist-get :textDocument)
+                                (plist-get :publishDiagnostics)
+                                (plist-get :tagSupport)))
+          (should (eq t (thread-first caps
+                                      (plist-get :workspace)
+                                      (plist-get :diagnostics)
+                                      (plist-get :refreshSupport))))
+          (should (eq t (thread-first caps
+                                      (plist-get :workspace)
+                                      (plist-get :applyEdit)))))))))
+
+;;;; Client-side commands
+
+(ert-deftest eglot-trx-test-client-commands ()
+  (let ((eglot-trx--client-commands nil)
+        called sent)
+    (cl-letf (((symbol-function 'eglot--request)
+               (lambda (_server method params &rest _)
+                 (push (cons method params) sent))))
+      (eglot-trx-add-client-command
+       "my.cmd" (lambda (server args) (setq called (list server args))))
+      (eglot-execute 'srv '(:title "T" :command "my.cmd" :arguments [1 2]))
+      (should (equal called '(srv (1 2))))
+      ;; Other commands still go to the server.
+      (eglot-execute 'srv '(:title "T" :command "other" :arguments []))
+      (should (equal (caar sent) :workspace/executeCommand))
+      (eglot-trx-remove-client-command "my.cmd")
+      (should-not eglot-trx--client-commands))))
+
+;;;; Code lenses
+
+(defmacro eglot-trx-test--with-lenses (lenses &rest body)
+  "Run BODY in a buffer showing the LSP code LENSES."
+  (declare (indent 1) (debug t))
+  `(with-temp-buffer
+     (insert "fn a() {}\n    fn b() {}\nfn c() {}\n")
+     (setq eglot-trx--active '(code-lens))
+     (cl-letf (((symbol-function 'eglot-trx-server-capable) #'ignore))
+       (eglot-trx-code-lens--apply 'srv ,lenses 'token))
+     ,@body))
+
+(defun eglot-trx-test--lens (line char title &optional command)
+  "Return a CodeLens on LINE and CHAR with TITLE and COMMAND."
+  `(:range (:start (:line ,line :character ,char)
+            :end (:line ,line :character ,(1+ char)))
+    :command (:title ,title :command ,(or command "cmd") :arguments [])))
+
+(ert-deftest eglot-trx-test-code-lens-render ()
+  (let ((eglot-trx-code-lens-position 'above)
+        (eglot-trx-code-lens-separator " | "))
+    (eglot-trx-test--with-lenses
+        (vector (eglot-trx-test--lens 1 7 "second")
+                (eglot-trx-test--lens 1 4 "first")
+                (eglot-trx-test--lens 2 0 "third")
+                ;; Unresolved: not shown.
+                '(:range (:start (:line 0 :character 0)
+                          :end (:line 0 :character 1))))
+      (let ((strings (mapcar (lambda (o)
+                               (cons (line-number-at-pos (overlay-start o))
+                                     (substring-no-properties
+                                      (overlay-get o 'before-string))))
+                             eglot-trx-code-lens--overlays)))
+        (should (equal (sort strings)
+                       '((2 . "    first | second\n") (3 . "third\n")))))
+      ;; Edits move the lenses.
+      (goto-char (point-min))
+      (insert "\n")
+      (eglot-trx-code-lens--render)
+      (should (equal (sort (mapcar (lambda (o)
+                                     (line-number-at-pos (overlay-start o)))
+                                   eglot-trx-code-lens--overlays))
+                     '(3 4)))
+      (eglot-trx-code-lens--clear)
+      (should-not (overlays-in (point-min) (point-max))))))
+
+(ert-deftest eglot-trx-test-code-lens-end-of-line ()
+  (let ((eglot-trx-code-lens-position 'end-of-line))
+    (eglot-trx-test--with-lenses (vector (eglot-trx-test--lens 0 0 "run"))
+      (let ((o (car eglot-trx-code-lens--overlays)))
+        (should (= (overlay-start o) (save-excursion (goto-char (point-min))
+                                                     (line-end-position))))
+        (should (equal (substring-no-properties (overlay-get o 'after-string))
+                       " run"))))))
+
+(ert-deftest eglot-trx-test-code-lens-execute ()
+  (eglot-trx-test--with-lenses
+      (vector (eglot-trx-test--lens 1 4 "first" "c1")
+              (eglot-trx-test--lens 1 7 "second" "c2")
+              (eglot-trx-test--lens 2 0 "third" "c3"))
+    (let (executed)
+      (cl-letf (((symbol-function 'eglot--current-server-or-lose)
+                 (lambda () 'srv))
+                ((symbol-function 'eglot-execute)
+                 (lambda (_ cmd) (push (plist-get cmd :command) executed)))
+                ((symbol-function 'completing-read)
+                 (lambda (_ choices &rest _)
+                   (should (equal (mapcar #'car choices) '("first" "second")))
+                   "second")))
+        (goto-char (point-min))
+        (should-error (eglot-trx-code-lens-execute) :type 'user-error)
+        (forward-line 1)
+        (eglot-trx-code-lens-execute)
+        (forward-line 1)
+        (eglot-trx-code-lens-execute))
+      (should (equal executed '("c3" "c2"))))))
+
+;;;; Semantic tokens
+
+(ert-deftest eglot-trx-test-semtok ()
+  (let ((eglot-semantic-token-types '("class"))
+        (eglot-semantic-token-modifiers '("readonly"))
+        (eglot-trx--semtok-names nil))
+    (unwind-protect
+        (progn
+          (eglot-trx-add-semtok 'one '(("trxTestType" . bold)
+                                       ("class" . italic))
+                                '(("trxTestModifier" . bold)))
+          (eglot-trx-add-semtok 'two '(("trxTestType" . italic)) nil)
+          (should (equal eglot-semantic-token-types '("class" "trxTestType")))
+          (should (member "trxTestModifier" eglot-semantic-token-modifiers))
+          ;; Eglot's own faces are not redirected; the first owner's
+          ;; face is used.
+          (should-not (get 'eglot-semantic-class 'face-alias))
+          (should (eq (get 'eglot-semantic-trxTestType 'face-alias) 'bold))
+          (should (facep 'eglot-semantic-trxTestType))
+          ;; A name stays while an owner uses it.
+          (eglot-trx-remove-semtok 'one)
+          (should (equal eglot-semantic-token-types '("class" "trxTestType")))
+          (should (equal eglot-semantic-token-modifiers '("readonly")))
+          (eglot-trx-remove-semtok 'two)
+          (should (equal eglot-semantic-token-types '("class")))
+          (should-not eglot-trx--semtok-names))
+      (put 'eglot-semantic-trxTestType 'face-alias nil)
+      (put 'eglot-semantic-trxTestModifier 'face-alias nil))))
+
 ;;;; ty
 
 (ert-deftest eglot-trx-test-ty-semtok-setup ()
   (let ((eglot-semantic-token-types '("class"))
         (eglot-semantic-token-modifiers '("readonly"))
-        (eglot-trx-ty--added nil))
-    (eglot-trx-ty--semtok-setup)
+        (eglot-trx--semtok-names nil)
+        (ext (eglot-trx--extension 'ty/semantic-tokens)))
+    (funcall (eglot-trx-extension-setup ext))
     (should (member "selfParameter" eglot-semantic-token-types))
     (should (member "escapeSequence" eglot-semantic-token-modifiers))
     (should (eq (get 'eglot-semantic-selfParameter 'face-alias)
                 'eglot-trx-ty-self-parameter))
-    (should (facep 'eglot-semantic-selfParameter))
-    (eglot-trx-ty--semtok-teardown)
+    (funcall (eglot-trx-extension-teardown ext))
     (should (equal eglot-semantic-token-types '("class")))
     (should (equal eglot-semantic-token-modifiers '("readonly")))))
+
+;;;; zuban
+
+(ert-deftest eglot-trx-test-zuban-init-options ()
+  (eglot-trx-test--with-config '((python-base-mode zuban/workspace-diagnostics))
+    (eglot-trx-mode 1)
+    (cl-letf (((symbol-function 'eglot--major-modes)
+               (lambda (_) '(python-ts-mode)))
+              ((symbol-function 'eglot--saved-initargs) (lambda (_) nil))
+              ((symbol-function 'jsonrpc--process) (lambda (_) 'proc))
+              ((symbol-function 'process-command)
+               (lambda (_) '("/usr/bin/zuban" "server"))))
+      (should (equal (eglot-initialization-options 'srv)
+                     '(:diagnosticMode "workspace")))
+      ;; The user's own options are kept alongside.
+      (cl-letf (((symbol-function 'eglot--saved-initargs)
+                 (lambda (_) '(:initializationOptions
+                               (:typeCheckingMode "mypy")))))
+        (should (equal (eglot-initialization-options 'srv)
+                       '(:typeCheckingMode "mypy"
+                         :diagnosticMode "workspace"))))
+      ;; ty is left alone.
+      (cl-letf (((symbol-function 'process-command)
+                 (lambda (_) '("ty" "server"))))
+        (should (hash-table-p (eglot-initialization-options 'srv)))))))
+
+(ert-deftest eglot-trx-test-zuban-format-status ()
+  (let ((status '(:version 1 :zubanVersion "0.11.2" :zubanPath "/bin/zuban"
+                  :typeCheckingEnabled t :fileErrorsIgnoredReason nil
+                  :mode "mypy")))
+    (should (equal (eglot-trx-zuban--format-status status)
+                   "Zuban 0.11.2\nExecutable: /bin/zuban\nMode: mypy
+Type checking: enabled\nErrors in this file: reported\n"))
+    (setq status (plist-put status :typeCheckingEnabled :json-false))
+    (setq status (plist-put status :fileErrorsIgnoredReason "Because."))
+    (should (string-match-p "Type checking: disabled\n.*ignored\n  Because\\.\n"
+                            (eglot-trx-zuban--format-status status)))))
+
+;;;; rust-analyzer
+
+(ert-deftest eglot-trx-test-ra-client-capabilities ()
+  (eglot-trx-test--with-config '((rust-ts-mode rust-analyzer/commands
+                                               rust-analyzer/server-status
+                                               rust-analyzer/code-lens))
+    (eglot-trx-mode 1)
+    (cl-letf (((symbol-function 'eglot--major-modes)
+               (lambda (_) '(rust-ts-mode)))
+              ((symbol-function 'jsonrpc--process) (lambda (_) 'proc))
+              ((symbol-function 'process-command)
+               (lambda (_) '("rustup" "run" "stable" "rust-analyzer"))))
+      (eglot-trx-test--with-fake-server srv
+        (should (equal (plist-get (eglot-client-capabilities srv)
+                                  :experimental)
+                       '(:localDocs t :serverStatusNotification t
+                         :commands (:commands ["rust-analyzer.runSingle"
+                                               "rust-analyzer.showReferences"
+                                               "rust-analyzer.gotoLocation"]))))
+        ;; Other servers are left alone.
+        (cl-letf (((symbol-function 'process-command)
+                   (lambda (_) '("clangd"))))
+          (should (hash-table-p (plist-get (eglot-client-capabilities srv)
+                                           :experimental))))))))
+
+(ert-deftest eglot-trx-test-ra-runnable-command ()
+  ;; As sent by rust-analyzer 1.100.
+  (let ((test '(:label "test tests::it_works" :kind "cargo"
+                :args (:environment (:RUSTC_TOOLCHAIN "/tc")
+                       :cwd "/p" :overrideCargo nil :workspaceRoot "/p"
+                       :cargoArgs ["test" "--package" "proj" "--lib"]
+                       :executableArgs ["tests::it_works" "--exact"])))
+        (check '(:label "cargo check" :kind "cargo"
+                 :args (:workspaceRoot "/w" :overrideCargo "my cargo"
+                        :cargoArgs ["check"] :executableArgs []))))
+    (should (equal (eglot-trx-rust-analyzer--runnable-command test)
+                   '("cargo test --package proj --lib -- tests\\:\\:it_works --exact"
+                     "/p/" ("RUSTC_TOOLCHAIN=/tc"))))
+    (should (equal (eglot-trx-rust-analyzer--runnable-command check)
+                   '("my\\ cargo check" "/w/" nil)))
+    (should (equal (car (eglot-trx-rust-analyzer--runnable-command
+                         '(:kind "shell" :args (:program "make"
+                                                :args ["a"] :cwd "/s"))))
+                   "make a"))
+    (should-error (eglot-trx-rust-analyzer--runnable-command '(:kind "npm"))
+                  :type 'user-error)))
+
+(ert-deftest eglot-trx-test-ra-docs-url ()
+  (let ((eglot-trx-rust-analyzer-prefer-local-docs t)
+        (here (concat "file://" (expand-file-name "eglot-trx.el"
+                                                  (file-name-directory
+                                                   (locate-library "eglot-trx"))))))
+    (should (equal (eglot-trx-rust-analyzer--docs-url "https://x") "https://x"))
+    (should (equal (eglot-trx-rust-analyzer--docs-url
+                    `(:web "https://x" :local ,here))
+                   here))
+    (should (equal (eglot-trx-rust-analyzer--docs-url
+                    `(:web "https://x" :local ,here) t)
+                   "https://x"))
+    (should (equal (eglot-trx-rust-analyzer--docs-url
+                    '(:web "https://x" :local "file:///no/such/file.html"))
+                   "https://x"))))
+
+(ert-deftest eglot-trx-test-ra-status-string ()
+  (let ((eglot-trx-rust-analyzer-show-busy t))
+    (should (equal (eglot-trx-rust-analyzer--status-string
+                    '(:health "ok" :quiescent t))
+                   ""))
+    (should (equal (eglot-trx-rust-analyzer--status-string nil) ""))
+    (should (equal (substring-no-properties
+                    (eglot-trx-rust-analyzer--status-string
+                     '(:health "ok" :quiescent :json-false)))
+                   "ra:busy"))
+    (let ((s (eglot-trx-rust-analyzer--status-string
+              '(:health "error" :quiescent t :message "bad Cargo.toml"))))
+      (should (equal (substring-no-properties s) "ra:error"))
+      (should (string-match-p "bad Cargo.toml" (get-text-property 0 'help-echo s)))))
+  (let ((eglot-trx-rust-analyzer-show-busy nil))
+    (should (equal (eglot-trx-rust-analyzer--status-string
+                    '(:health "ok" :quiescent :json-false))
+                   ""))))
+
+(ert-deftest eglot-trx-test-ra-status-notification ()
+  (let ((eglot-trx-rust-analyzer--status (make-hash-table :test #'eq))
+        (inhibit-message t))
+    (eglot-handle-notification 'srv 'experimental/serverStatus
+                               :health "warning" :quiescent t
+                               :message "proc macros failed")
+    (should (equal (plist-get (gethash 'srv eglot-trx-rust-analyzer--status)
+                              :message)
+                   "proc macros failed"))))
+
+(ert-deftest eglot-trx-test-ra-status-mode-line ()
+  (with-temp-buffer
+    (let ((eglot-mode-line-format '(eglot-mode-line-session)))
+      (eglot-trx-rust-analyzer--status-enable)
+      (eglot-trx-rust-analyzer--status-enable)
+      (should (equal eglot-mode-line-format
+                     '(eglot-mode-line-session
+                       eglot-trx-rust-analyzer-mode-line)))
+      (eglot-trx-rust-analyzer--status-disable)
+      (should (equal eglot-mode-line-format '(eglot-mode-line-session))))))
+
+(ert-deftest eglot-trx-test-ra-syntax-tree ()
+  (let ((source (generate-new-buffer " *src*")))
+    (unwind-protect
+        (with-temp-buffer
+          (with-current-buffer source (insert "fn é() {}"))
+          (eglot-trx-rust-analyzer--insert-syntax
+           ;; "é" is two bytes, so `()' starts at byte 5.
+           '(:type "Node" :kind "FN" :start [0 0 0] :end [10 0 9]
+             :children [(:type "Token" :kind "IDENT" :start [3 0 3]
+                         :end [5 0 4] :children [])
+                        (:type "Token" :kind "L_PAREN" :start [5 0 4]
+                         :end [6 0 5])])
+           source 0)
+          (should (equal (buffer-string)
+                         "FN@1:0..1:9\n  IDENT@1:3..1:4 \"é\"\n  L_PAREN@1:4..1:5 \"(\"\n"))
+          (goto-char (point-min))
+          (forward-line 1)
+          (let ((b (button-at (+ 2 (point)))))
+            (should (= 4 (button-get b 'beg)))
+            (should (= 5 (button-get b 'end)))))
+      (kill-buffer source))))
 
 (provide 'eglot-trx-test)
 ;;; eglot-trx-test.el ends here

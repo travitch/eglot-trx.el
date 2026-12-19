@@ -19,7 +19,7 @@
 
 ;;; Commentary:
 
-;; Two extensions:
+;; Three extensions:
 ;;
 ;; `workspace-diagnostics' asks the server for diagnostics of every
 ;; file in the project (workspace/diagnostic), not just open ones, and
@@ -30,6 +30,11 @@
 ;; descriptions and provides `eglot-trx-browse-diagnostic-docs', which
 ;; opens the documentation link a server attaches to a diagnostic
 ;; (e.g. https://ty.dev/rules#unresolved-reference).
+;;
+;; `diagnostic-refresh' handles workspace/diagnostic/refresh, which
+;; Eglot ignores: servers send it when diagnostics they gave before
+;; are out of date (e.g. rust-analyzer once it has indexed the
+;; project), and the diagnostics of open buffers are pulled again.
 
 ;;; Code:
 
@@ -171,21 +176,6 @@ The server may need configuring to check the whole workspace (for ty: \
 
 ;;;; diagnostic-docs
 
-(cl-defmethod eglot-client-capabilities :around (server)
-  "Advertise diagnostic code descriptions if `diagnostic-docs' wants them."
-  (let ((caps (cl-call-next-method)))
-    (when (and (bound-and-true-p eglot-trx-mode)
-               (memq 'diagnostic-docs
-                     (eglot-trx--extensions-for-modes
-                      (eglot--major-modes server))))
-      (when-let* ((td (plist-get caps :textDocument))
-                  (pd (plist-get td :publishDiagnostics)))
-        (setq pd (plist-put (copy-sequence pd) :codeDescriptionSupport t))
-        (setq caps (plist-put (copy-sequence caps) :textDocument
-                              (plist-put (copy-sequence td)
-                                         :publishDiagnostics pd)))))
-    caps))
-
 (defun eglot-trx-diagnostics--doc-links (diags)
   "Return an alist (LABEL . URL) of documentation links in DIAGS."
   (cl-loop
@@ -219,7 +209,55 @@ have documentation, prompt for one."
     (browse-url url)))
 
 (eglot-trx-define-extension diagnostic-docs
-  "Browse documentation links attached to diagnostics.")
+  "Browse documentation links attached to diagnostics."
+  :client-capabilities
+  (lambda (_server)
+    '(:textDocument (:publishDiagnostics (:codeDescriptionSupport t)))))
+
+;;;; diagnostic-refresh
+
+(defvar eglot-trx-diagnostics--refresh-timers nil
+  "Alist of (SERVER . TIMER) for pending diagnostic refreshes.")
+
+(defun eglot-trx-diagnostics--pull (server)
+  "Pull diagnostics again from SERVER for the buffers it manages.
+Only buffers whose Flymake runs Eglot's backend are considered.  If
+`workspace-diagnostics' is in use, refresh those too."
+  (setq eglot-trx-diagnostics--refresh-timers
+        (assq-delete-all server eglot-trx-diagnostics--refresh-timers))
+  (when (jsonrpc-running-p server)
+    (let ((bufs (cl-loop for b in (eglot--managed-buffers server)
+                         when (buffer-local-value 'eglot--flymake-report-fn b)
+                         collect b)))
+      ;; A pull from a buffer that has been edited also pulls for all
+      ;; the server's other buffers.  Otherwise each pulls only itself.
+      (if-let* ((edited (cl-find-if
+                         (lambda (b)
+                           (cl-plusp (buffer-local-value 'eglot--docver b)))
+                         bufs)))
+          (with-current-buffer edited (eglot--flymake-pull))
+        (dolist (b bufs)
+          (with-current-buffer b (eglot--flymake-pull)))))
+    (when (eglot-trx-enabled-for-server-p 'workspace-diagnostics server)
+      (eglot-trx-diagnostics--refresh server))))
+
+(cl-defmethod eglot-handle-request
+  (server (_method (eql workspace/diagnostic/refresh)))
+  "Pull diagnostics again from SERVER, if `diagnostic-refresh' is enabled.
+Servers often send several refreshes in a row, so the pull is
+slightly delayed and they are coalesced."
+  (when (and (eglot-trx-enabled-for-server-p 'diagnostic-refresh server)
+             (not (assq server eglot-trx-diagnostics--refresh-timers)))
+    (push (cons server (run-with-timer 0.3 nil #'eglot-trx-diagnostics--pull
+                                       server))
+          eglot-trx-diagnostics--refresh-timers))
+  nil)
+
+(eglot-trx-define-extension diagnostic-refresh
+  "Pull diagnostics again when the server asks (workspace/diagnostic/refresh)."
+  :capability '(:diagnosticProvider)
+  :client-capabilities
+  (lambda (_server) '(:workspace (:diagnostics (:refreshSupport t)))))
 
 (provide 'eglot-trx-diagnostics)
 ;;; eglot-trx-diagnostics.el ends here

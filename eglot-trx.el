@@ -27,7 +27,8 @@
 
 ;; eglot-trx adds support for LSP features that Eglot does not use
 ;; itself (folding ranges, selection ranges, file-rename refactoring,
-;; workspace diagnostics, diagnostic documentation links, ...) plus
+;; workspace diagnostics, diagnostic documentation links, code
+;; lenses, ...) plus
 ;; language-server-specific extras.
 ;;
 ;; Nothing happens until you enable extensions for some major modes:
@@ -43,8 +44,9 @@
 ;;
 ;; Extensions are named by symbols.  Generic extensions have plain
 ;; names (`folding'); language-specific ones are prefixed by the
-;; language server (`ty/semantic-tokens') and live in a separate file
-;; (eglot-trx-ty.el) that is loaded on demand.
+;; language server (`ty/semantic-tokens', `rust-analyzer/runnables')
+;; and live in a separate file per server (eglot-trx-ty.el,
+;; eglot-trx-rust-analyzer.el) that is loaded on demand.
 ;;
 ;; An extension enabled for a mode is only activated in a buffer when
 ;; the buffer's server advertises the capability the extension needs
@@ -97,7 +99,11 @@ extension stops being active.")
   (init-options nil :documentation
                 "Function of one argument, a server about to be
 initialized, returning a plist of initializationOptions to send it, or
-nil.  Options the user configured take precedence."))
+nil.  Options the user configured take precedence.")
+  (client-capabilities nil :documentation
+                       "Function of one argument, a server about to be
+initialized, returning a plist of client capabilities to advertise in
+addition to Eglot's, or nil.  Merged recursively into Eglot's."))
 
 (defvar eglot-trx--extensions (make-hash-table :test #'eq)
   "Registered extensions, keyed by name.")
@@ -126,7 +132,12 @@ PROPS is a plist; all values are evaluated:
                or nil.  Called for servers of the modes the extension
                is enabled for, before the server's name or
                capabilities are known (see `eglot-trx-server-command-p').
-               Options the user configured win."
+               Options the user configured win.
+  :client-capabilities
+               function of a server returning a plist of client
+               capabilities to advertise in addition to Eglot's, or
+               nil.  Called like :init-options functions; the plist
+               is merged recursively into Eglot's capabilities."
   (declare (indent 1) (doc-string 2))
   `(eglot-trx--register
     (eglot-trx--make-extension :name ',name :doc ,doc ,@props)))
@@ -270,7 +281,7 @@ known.  Matches PROGRAM anywhere in the command, so wrappers such as
                     (equal (file-name-nondirectory arg) program)))
              cmd)))
 
-;;;; Initialization options
+;;;; Initialization options and client capabilities
 
 (defun eglot-trx--merge-init-options (base extra)
   "Merge plist EXTRA into the initializationOptions BASE.
@@ -286,22 +297,136 @@ JSON object; a non-empty hash table is returned unchanged."
            result))
         (t base)))
 
-(cl-defmethod eglot-initialization-options :around (server)
-  "Add initializationOptions from eglot-trx extensions enabled for SERVER."
-  (let ((opts (cl-call-next-method)))
+(defun eglot-trx--merge-capabilities (base extra)
+  "Merge the capabilities plist EXTRA into BASE, recursively.
+Where both have a plist for a key, the plists are merged; otherwise
+EXTRA's value wins.  An empty JSON object in BASE is replaced, and a
+non-empty hash table is kept."
+  (cl-flet ((plistp (x) (and (consp x) (keywordp (car x)))))
+    (cond ((null extra) base)
+          ((and (hash-table-p base) (zerop (hash-table-count base))) extra)
+          ((hash-table-p base) base)
+          ((and (plistp base) (plistp extra))
+           (let ((result (copy-sequence base)))
+             (cl-loop for (k v) on extra by #'cddr
+                      do (setq result
+                               (plist-put result k
+                                          (if (plist-member result k)
+                                              (eglot-trx--merge-capabilities
+                                               (plist-get result k) v)
+                                            v))))
+             result))
+          (t extra))))
+
+(defun eglot-trx--collect-from-extensions (server slot what merge init)
+  "Fold the results of SLOT functions of SERVER's extensions into INIT.
+SLOT is an accessor of `eglot-trx-extension'; its function is called
+with SERVER and the result combined with MERGE.  WHAT names the
+result in warnings."
+  (let ((acc init))
     (when (bound-and-true-p eglot-trx-mode)
       (dolist (name (eglot-trx--extensions-for-modes
                      (eglot--major-modes server)))
         (when-let* ((ext (eglot-trx--extension name t))
-                    (fn (eglot-trx-extension-init-options ext)))
+                    (fn (funcall slot ext)))
           (condition-case err
-              (setq opts (eglot-trx--merge-init-options opts
-                                                        (funcall fn server)))
+              (setq acc (funcall merge acc (funcall fn server)))
             (error (display-warning
                     'eglot-trx
-                    (format "Extension `%s' failed computing init options: %s"
-                            name (error-message-string err))))))))
-    opts))
+                    (format "Extension `%s' failed computing %s: %s"
+                            name what (error-message-string err))))))))
+    acc))
+
+(cl-defmethod eglot-initialization-options :around (server)
+  "Add initializationOptions from eglot-trx extensions enabled for SERVER."
+  (eglot-trx--collect-from-extensions
+   server #'eglot-trx-extension-init-options "init options"
+   #'eglot-trx--merge-init-options (cl-call-next-method)))
+
+(cl-defmethod eglot-client-capabilities :around (server)
+  "Add client capabilities from eglot-trx extensions enabled for SERVER."
+  (eglot-trx--collect-from-extensions
+   server #'eglot-trx-extension-client-capabilities "client capabilities"
+   #'eglot-trx--merge-capabilities (cl-call-next-method)))
+
+;;;; Client-side commands
+
+(defvar eglot-trx--client-commands nil
+  "Alist of (COMMAND . FUNCTION) registered by `eglot-trx-add-client-command'.")
+
+(defun eglot-trx-add-client-command (command function)
+  "Run FUNCTION when Eglot is asked to execute the LSP command COMMAND.
+COMMAND is a string.  Some servers expect the client to implement
+commands they put in code lenses, code actions and so on (e.g.
+\"rust-analyzer.runSingle\"), rather than having
+workspace/executeCommand sent back to them.  FUNCTION is called with
+the server and the command's arguments, as a list."
+  (setf (alist-get command eglot-trx--client-commands nil nil #'equal)
+        function))
+
+(defun eglot-trx-remove-client-command (command)
+  "Undo `eglot-trx-add-client-command' for COMMAND."
+  (setf (alist-get command eglot-trx--client-commands nil t #'equal) nil))
+
+(cl-defmethod eglot-execute :around (server action)
+  "Run ACTION with a client-side handler for SERVER, if it has one.
+See `eglot-trx-add-client-command'."
+  (if-let* ((command (plist-get action :command))
+            ((stringp command))
+            (fn (alist-get command eglot-trx--client-commands
+                           nil nil #'equal)))
+      (funcall fn server (append (plist-get action :arguments) nil))
+    (cl-call-next-method)))
+
+;;;; Semantic tokens
+
+(defvar eglot-trx--semtok-names nil
+  "Semantic token names added to Eglot's lists by `eglot-trx-add-semtok'.
+An alist mapping (VARIABLE . NAME) to the list of owners using it.")
+
+(defun eglot-trx-add-semtok (owner types modifiers)
+  "Teach Eglot semantic token TYPES and MODIFIERS, on behalf of OWNER.
+TYPES and MODIFIERS are alists (NAME . FACE).  Each NAME is added to
+`eglot-semantic-token-types' or `eglot-semantic-token-modifiers', and
+Eglot's face for it, `eglot-semantic-NAME', is made an alias of FACE.
+An existing face of that name is left alone: Eglot's own, or one set
+up by another owner.  OWNER is a symbol, used by
+`eglot-trx-remove-semtok'."
+  (pcase-dolist (`(,var . ,vals) `((eglot-semantic-token-types . ,types)
+                                   (eglot-semantic-token-modifiers
+                                    . ,modifiers)))
+    (pcase-dolist (`(,name . ,face) vals)
+      (let ((sym (intern (concat "eglot-semantic-" name)))
+            (key (cons var name)))
+        (unless (or (get sym 'face-alias) (get sym 'face-defface-spec))
+          (put sym 'face-alias face))
+        (unless (or (assoc key eglot-trx--semtok-names)
+                    (member name (symbol-value var)))
+          ;; Only names we add are tracked, and later removed.
+          (set var (append (symbol-value var) (list name)))
+          (push (list key) eglot-trx--semtok-names))
+        (when-let* ((entry (assoc key eglot-trx--semtok-names)))
+          (cl-pushnew owner (cdr entry)))))))
+
+(defun eglot-trx-remove-semtok (owner)
+  "Undo `eglot-trx-add-semtok' for OWNER.
+Names no other owner uses are removed from Eglot's lists."
+  (dolist (entry eglot-trx--semtok-names)
+    (setcdr entry (delq owner (cdr entry)))
+    (unless (cdr entry)
+      (pcase-let ((`(,var . ,name) (car entry)))
+        (set var (remove name (symbol-value var))))))
+  (setq eglot-trx--semtok-names (cl-remove-if-not #'cdr
+                                                  eglot-trx--semtok-names)))
+
+(defun eglot-trx-semtok-refontify ()
+  "Refontify the current buffer with semantic tokens.
+Token decodings Eglot cached before the token lists changed are
+discarded."
+  (when-let* ((server (eglot-current-server)))
+    (clrhash (slot-value server 'semtok-cache)))
+  (when (bound-and-true-p eglot-semantic-tokens-mode)
+    (font-lock-flush)))
 
 ;;;; Buffer activation
 
@@ -438,6 +563,7 @@ Not bound by default; bind it to a prefix, e.g.
   "r" #'eglot-trx-rename-file
   "w" #'eglot-trx-workspace-diagnostics
   "d" #'eglot-trx-browse-diagnostic-docs
+  "l" #'eglot-trx-code-lens-execute
   "?" #'eglot-trx-status)
 (fset 'eglot-trx-command-map eglot-trx-command-map)
 
@@ -449,5 +575,6 @@ Not bound by default; bind it to a prefix, e.g.
 (require 'eglot-trx-selection)
 (require 'eglot-trx-rename)
 (require 'eglot-trx-diagnostics)
+(require 'eglot-trx-code-lens)
 
 ;;; eglot-trx.el ends here

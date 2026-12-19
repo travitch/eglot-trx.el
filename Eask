@@ -12,7 +12,7 @@
 (files "eglot-trx*.el")
 
 (script "test" "eask test ert test/*-test.el")
-(script "test-integration" "eask test ert test/eglot-trx-integration.el")
+(script "test-integration" "eask test ert test/*-integration.el")
 
 (source "gnu")
 (source "melpa")

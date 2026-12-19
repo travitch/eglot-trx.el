@@ -1,6 +1,7 @@
 EASK ?= eask
 
 UNIT_TESTS = $(wildcard test/*-test.el)
+INTEGRATION_TESTS = $(wildcard test/*-integration.el)
 
 .PHONY: all deps compile test test-integration lint checkdoc package-lint clean
 
@@ -16,9 +17,10 @@ compile:
 test: compile
 	$(EASK) test ert $(UNIT_TESTS)
 
-# Runs against a real ty language server; skipped if ty is missing.
+# Runs against real language servers (ty, zuban, rust-analyzer); tests for a
+# server that is not installed are skipped.
 test-integration: compile
-	$(EASK) test ert test/eglot-trx-integration.el
+	$(EASK) test ert $(INTEGRATION_TESTS)
 
 lint: checkdoc package-lint
 

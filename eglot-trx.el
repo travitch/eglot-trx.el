@@ -51,7 +51,8 @@
 ;; An extension enabled for a mode is only activated in a buffer when
 ;; the buffer's server advertises the capability the extension needs
 ;; (respecting `eglot-ignored-server-capabilities') and, for
-;; server-specific extensions, when the server's name matches.  Use
+;; server-specific extensions, when the server is recognized (by its
+;; serverInfo name or otherwise).  Use
 ;; \\[eglot-trx-status] to see what is active in the current buffer.
 ;;
 ;; New extensions are declared with `eglot-trx-define-extension'.
@@ -83,7 +84,12 @@ The extension is only activated in buffers whose server has it.  Nil
 means no capability is required.")
   (servers nil :documentation
            "List of server names (LSP serverInfo name) the extension
-works with, or nil for any server.")
+works with.  If neither this nor SERVER-P is set, any server.")
+  (server-p nil :documentation
+            "Function of one argument, an initialized server, returning
+non-nil if the extension works with it.  For servers that send no
+serverInfo.  The extension works with a server matching either this
+or SERVERS.")
   (setup nil :documentation
          "Function of no arguments run once, when the extension is
 first enabled.  Use it for global configuration (advice, variables
@@ -104,7 +110,12 @@ nil.  Merged recursively; values the user configured take precedence.")
   (client-capabilities nil :documentation
                        "Function of one argument, a server about to be
 initialized, returning a plist of client capabilities to advertise in
-addition to Eglot's, or nil.  Merged recursively into Eglot's."))
+addition to Eglot's, or nil.  Merged recursively into Eglot's.")
+  (workspace-configuration nil :documentation
+                           "Function of one argument, a server the
+extension is usable with, returning a plist of workspace configuration
+settings, or nil.  Merged recursively into the configuration Eglot
+sends; values from `eglot-workspace-configuration' take precedence."))
 
 (defvar eglot-trx--extensions (make-hash-table :test #'eq)
   "Registered extensions, keyed by name.")
@@ -120,7 +131,13 @@ PROPS is a plist; all values are evaluated:
                that must be present for the extension to activate,
                e.g. \\='(:foldingRangeProvider).
   :servers     list of LSP server names (as reported in serverInfo)
-               the extension supports; nil means any server.
+               the extension supports.
+  :server-p    function of an initialized server returning non-nil if
+               the extension supports it, for servers that send no
+               serverInfo; typically it calls
+               `eglot-trx-server-command-p'.  An extension with
+               :servers, :server-p or both supports a server that
+               either matches; with neither, it supports any server.
   :setup       function run once, when the extension is first enabled.
   :teardown    function undoing :setup, run when `eglot-trx-mode' is
                turned off.
@@ -140,7 +157,20 @@ PROPS is a plist; all values are evaluated:
                function of a server returning a plist of client
                capabilities to advertise in addition to Eglot's, or
                nil.  Called like :init-options functions; the plist
-               is merged recursively into Eglot's capabilities."
+               is merged recursively into Eglot's capabilities.
+  :workspace-configuration
+               function of a server returning a plist of workspace
+               settings (in the format of
+               `eglot-workspace-configuration'), or nil.  Called only
+               for initialized servers the extension is enabled and
+               usable for.  The plist is merged recursively into what
+               Eglot sends with workspace/didChangeConfiguration and
+               uses to answer workspace/configuration; where both set
+               the same value, the user's `eglot-workspace-configuration'
+               (then the earlier extension's) wins.
+
+To answer workspace/configuration requests with computed values, see
+`eglot-trx-add-configuration-handler'."
   (declare (indent 1) (doc-string 2))
   `(eglot-trx--register
     (eglot-trx--make-extension :name ',name :doc ,doc ,@props)))
@@ -251,12 +281,27 @@ capability value, t, or nil."
   "Non-nil if extension EXT can work with SERVER.
 Return t, or a string explaining why not."
   (let ((servers (eglot-trx-extension-servers ext))
+        (server-p (eglot-trx-extension-server-p ext))
         (cap (eglot-trx-extension-capability ext)))
-    (cond ((and servers
-                (not (member (eglot-trx-server-name server) servers)))
-           (format "needs server %s, have %s"
-                   (string-join servers " or ")
-                   (or (eglot-trx-server-name server) "unnamed server")))
+    (cond ((and (or servers server-p)
+                (not (member (eglot-trx-server-name server) servers))
+                (not (and server-p
+                          (condition-case err (funcall server-p server)
+                            (error
+                             (display-warning
+                              'eglot-trx
+                              (format "Extension `%s' failed in :server-p: %s"
+                                      (eglot-trx-extension-name ext)
+                                      (error-message-string err)))
+                             nil)))))
+           (let ((have (or (eglot-trx-server-name server) "unnamed server")))
+             (if servers
+                 (format "needs server %s%s, have %s"
+                         (string-join servers " or ")
+                         (if server-p " (or one recognized by :server-p)" "")
+                         have)
+               (format "server not supported (not recognized by \
+:server-p), have %s" have))))
           ((and cap (not (apply #'eglot-trx-server-capable server cap)))
            (format "server lacks capability %s"
                    (mapconcat #'symbol-name cap ".")))
@@ -362,17 +407,22 @@ non-empty hash table is kept."
              result))
           (t extra))))
 
-(defun eglot-trx--collect-from-extensions (server slot what merge init)
+(defun eglot-trx--collect-from-extensions (server slot what merge init
+                                                  &optional usable-only)
   "Fold the results of SLOT functions of SERVER's extensions into INIT.
 SLOT is an accessor of `eglot-trx-extension'; its function is called
 with SERVER and the result combined with MERGE.  WHAT names the
-result in warnings."
+result in warnings.  If USABLE-ONLY, skip extensions that are not
+usable with SERVER (see `eglot-trx--usable-p'), which needs SERVER
+to be initialized."
   (let ((acc init))
     (when (bound-and-true-p eglot-trx-mode)
       (dolist (name (eglot-trx--extensions-for-modes
                      (eglot--major-modes server)))
         (when-let* ((ext (eglot-trx--extension name t))
-                    (fn (funcall slot ext)))
+                    (fn (funcall slot ext))
+                    ((or (not usable-only)
+                         (eq t (eglot-trx--usable-p ext server)))))
           (condition-case err
               (setq acc (funcall merge acc (funcall fn server)))
             (error (display-warning
@@ -392,6 +442,185 @@ result in warnings."
   (eglot-trx--collect-from-extensions
    server #'eglot-trx-extension-client-capabilities "client capabilities"
    #'eglot-trx--merge-capabilities (cl-call-next-method)))
+
+;;;; Workspace configuration
+
+;; Eglot has no generic function for the workspace configuration, so
+;; extensions' :workspace-configuration is added by advising
+;; `eglot--workspace-configuration-plist', the one function computing
+;; it for workspace/didChangeConfiguration, for answering
+;; workspace/configuration and for `eglot-show-workspace-configuration'.
+;; Alternatives miss some of these (methods of `eglot-handle-request'),
+;; or are overridden by the user's own setting (a function as the
+;; default value of `eglot-workspace-configuration').  The advice is
+;; added and removed by `eglot-trx-mode'.
+
+(defun eglot-trx--workspace-configuration-advice (orig server &optional path)
+  "Around advice for `eglot--workspace-configuration-plist'.
+Call ORIG with SERVER and PATH, then merge into the result the plists
+of the :workspace-configuration functions of the extensions usable
+with SERVER.  The user's values win."
+  (eglot-trx--collect-from-extensions
+   server #'eglot-trx-extension-workspace-configuration
+   "workspace configuration" #'eglot-trx--merge-init-options
+   (funcall orig server path) t))
+
+(defvar eglot-trx--configuration-handlers nil
+  "Alist of (NAME . FUNCTION) registered by `eglot-trx-add-configuration-handler'.")
+
+(defun eglot-trx-add-configuration-handler (name function)
+  "Let FUNCTION answer workspace/configuration requests for extension NAME.
+When a server asks for a configuration section (ConfigurationItem)
+that the workspace configuration does not set, FUNCTION is called
+with three arguments: the server, the section (a string such as
+\"java.format.tabSize\", or nil) and the file name of the item's
+scopeUri (or nil).  It returns the value to send, or nil if it has
+none; use :json-false for false.
+
+The workspace configuration is the user's
+`eglot-workspace-configuration' plus extensions'
+:workspace-configuration, so values set there always win.  Dotted
+sections are looked up in it as nested objects: \"a.b\" finds the
+value of :b in the value of :a.
+
+FUNCTION is only consulted for servers NAME is enabled and usable
+for (see `eglot-trx-enabled-for-server-p'), so it may be registered
+when the extension's file is loaded.  Handlers are tried in the
+order registered, until one returns non-nil.  Registering again for
+NAME replaces its function."
+  (if-let* ((entry (assq name eglot-trx--configuration-handlers)))
+      (setcdr entry function)
+    (setq eglot-trx--configuration-handlers
+          (append eglot-trx--configuration-handlers
+                  (list (cons name function))))))
+
+(defun eglot-trx-remove-configuration-handler (name)
+  "Undo `eglot-trx-add-configuration-handler' for extension NAME."
+  (setq eglot-trx--configuration-handlers
+        (assq-delete-all name eglot-trx--configuration-handlers)))
+
+(defun eglot-trx--configuration-lookup (config parts)
+  "Return the value of the section PARTS in the plist CONFIG, or nil.
+PARTS is a dotted section split at the dots.  Keys may themselves
+contain dots: (\"a\" \"b\" \"c\") matches (:a (:b (:c VALUE))) and
+\(:a.b (:c VALUE)), longest key first."
+  (when (and (consp config) (keywordp (car config)))
+    (cl-loop for n from (length parts) downto 1
+             for probe = (plist-member
+                          config
+                          (intern (concat ":" (string-join
+                                               (take n parts) "."))))
+             thereis (and probe
+                          (if (= n (length parts))
+                              (cadr probe)
+                            (eglot-trx--configuration-lookup
+                             (cadr probe) (nthcdr n parts)))))))
+
+(defun eglot-trx--configuration-value (server section path config)
+  "Return the value of configuration SECTION for SERVER, or nil.
+PATH is the file name of the scope, or nil.  Look the dotted SECTION
+up in CONFIG, a function of PATH returning the workspace
+configuration, then ask the handlers of
+`eglot-trx-add-configuration-handler'."
+  (or (and section (string-search "." section)
+           (eglot-trx--configuration-lookup (funcall config path)
+                                            (split-string section "\\.")))
+      (cl-loop for (name . fn) in eglot-trx--configuration-handlers
+               thereis
+               (and (eglot-trx-enabled-for-server-p name server)
+                    (condition-case err
+                        (funcall fn server section path)
+                      (error
+                       (display-warning
+                        'eglot-trx
+                        (format "Extension `%s' failed answering \
+configuration %s: %s"
+                                name section (error-message-string err)))
+                       nil))))))
+
+(cl-defmethod eglot-handle-request :around
+  (server (_method (eql workspace/configuration)) &key items)
+  "Answer the configuration ITEMS of SERVER that Eglot cannot.
+Eglot only matches sections with top-level keys of the workspace
+configuration.  Look dotted sections up as nested objects, then ask
+the handlers of `eglot-trx-add-configuration-handler'."
+  (let ((result (cl-call-next-method)))
+    (when (and (bound-and-true-p eglot-trx-mode) (vectorp result))
+      (let* ((cache nil)
+             (config
+              (lambda (path)
+                (let ((hit (assoc path cache)))
+                  (unless hit
+                    (setq hit (cons path (eglot--workspace-configuration-plist
+                                          server path)))
+                    (push hit cache))
+                  (cdr hit)))))
+        (cl-loop for item in (append items nil)
+                 for i from 0 below (length result)
+                 unless (aref result i)
+                 do (aset result i
+                          (let ((scope (plist-get item :scopeUri)))
+                            (eglot-trx--configuration-value
+                             server (plist-get item :section)
+                             (and scope (eglot-uri-to-path scope))
+                             config))))))
+    result))
+
+;;;; Formatting options
+
+(defcustom eglot-trx-indent-offset-variables
+  '((java-ts-mode . java-ts-mode-indent-offset)
+    (c-ts-base-mode . c-ts-mode-indent-offset)
+    (csharp-ts-mode . csharp-ts-mode-indent-offset)
+    (typescript-ts-base-mode . typescript-ts-mode-indent-offset)
+    (typescript-mode . typescript-indent-level)
+    (json-ts-mode . json-ts-mode-indent-offset)
+    (js-base-mode . js-indent-level)
+    (css-base-mode . css-indent-offset)
+    (python-base-mode . python-indent-offset)
+    (rust-ts-mode . rust-ts-mode-indent-offset)
+    (rust-mode . rust-indent-offset)
+    (go-ts-mode . go-ts-mode-indent-offset)
+    (lua-ts-mode . lua-ts-indent-offset)
+    (ruby-base-mode . ruby-indent-level)
+    (sh-base-mode . sh-basic-offset)
+    (cmake-ts-mode . cmake-ts-mode-indent-offset)
+    (elixir-ts-mode . elixir-ts-indent-offset))
+  "Variables holding the indentation step of major modes.
+An alist of entries (MODE . VARIABLE), tried in order by
+`eglot-trx-indent-offset': the first entry whose MODE the buffer's
+major mode is or derives from, and whose VARIABLE is bound to an
+integer, gives the step."
+  :type '(alist :key-type (symbol :tag "Major mode")
+                :value-type (variable :tag "Variable")))
+
+(defvar c-basic-offset)
+(defvar c-buffer-is-cc-mode)
+
+(defun eglot-trx-indent-offset (&optional buffer)
+  "Return the indentation step of BUFFER, or the current buffer.
+Use the major mode's variable in `eglot-trx-indent-offset-variables',
+then `c-basic-offset' in CC Mode buffers, else `tab-width'."
+  (with-current-buffer (or buffer (current-buffer))
+    (or (cl-loop for (mode . var) in eglot-trx-indent-offset-variables
+                 when (and (derived-mode-p mode)
+                           (boundp var)
+                           (integerp (symbol-value var)))
+                 return (symbol-value var))
+        (and (bound-and-true-p c-buffer-is-cc-mode)
+             (boundp 'c-basic-offset)
+             (integerp c-basic-offset)
+             c-basic-offset)
+        tab-width)))
+
+(defun eglot-trx-formatting-options (&optional buffer)
+  "Return LSP FormattingOptions for BUFFER, or the current buffer.
+A plist (:tabSize N :insertSpaces BOOL).  N is the indentation step
+\(`eglot-trx-indent-offset'), which is how servers generating code
+use it, and BOOL is t or :json-false following `indent-tabs-mode'."
+  (with-current-buffer (or buffer (current-buffer))
+    `(:tabSize ,(eglot-trx-indent-offset)
+      :insertSpaces ,(if indent-tabs-mode :json-false t))))
 
 ;;;; Client-side commands
 
@@ -558,12 +787,16 @@ Which extensions are used where is controlled by
   (if eglot-trx-mode
       (progn
         (add-hook 'eglot-managed-mode-hook #'eglot-trx--managed-mode-hook)
+        (advice-add 'eglot--workspace-configuration-plist :around
+                    #'eglot-trx--workspace-configuration-advice)
         (pcase-dolist (`(,_ . ,exts) eglot-trx-extensions)
           (dolist (name exts)
             (when-let* ((ext (eglot-trx--extension name t)))
               (eglot-trx--ensure-setup ext))))
         (eglot-trx--refresh-all))
     (remove-hook 'eglot-managed-mode-hook #'eglot-trx--managed-mode-hook)
+    (advice-remove 'eglot--workspace-configuration-plist
+                   #'eglot-trx--workspace-configuration-advice)
     (eglot-trx--refresh-all)
     (dolist (name eglot-trx--setup-done)
       (when-let* ((ext (eglot-trx--extension name t)))

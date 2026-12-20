@@ -143,25 +143,6 @@ buffer's project.  If EXTENSION, it must be enabled for that server."
   (when edit
     (eglot--apply-workspace-edit server edit this-command)))
 
-;;;; Indentation
-
-(defvar java-ts-mode-indent-offset)
-(defvar c-basic-offset)
-
-(defun eglot-trx-jdtls--indent-offset ()
-  "Return the indentation step of the current buffer."
-  (cond ((and (derived-mode-p 'java-ts-mode)
-              (boundp 'java-ts-mode-indent-offset))
-         java-ts-mode-indent-offset)
-        ((and (boundp 'c-basic-offset) (integerp c-basic-offset))
-         c-basic-offset)
-        (t tab-width)))
-
-(defun eglot-trx-jdtls--formatting-options ()
-  "Return LSP FormattingOptions for the current buffer."
-  `(:tabSize ,(eglot-trx-jdtls--indent-offset)
-    :insertSpaces ,(if indent-tabs-mode :json-false t)))
-
 ;;;; Choosing
 
 (defun eglot-trx-jdtls--labelled (items label)
@@ -810,7 +791,7 @@ RefactorWorkspaceEdit, after applying it."
    (eglot-trx-jdtls--request server :java/getRefactorEdit
                              `(:command ,command
                                :context ,params
-                               :options ,(eglot-trx-jdtls--formatting-options)
+                               :options ,(eglot-trx-formatting-options)
                                :commandArguments ,(vconcat arguments)))))
 
 (defun eglot-trx-jdtls--package-label (node)
@@ -1284,32 +1265,20 @@ entries are included."
 
 ;;;; jdtls/format-settings
 
-(defun eglot-trx-jdtls--format-setting (item)
-  "Return the value for the ConfigurationItem ITEM, or nil.
+(defun eglot-trx-jdtls--format-setting (_server section path)
+  "Answer the configuration SECTION for the file PATH, or return nil.
 Answer java.format.tabSize and java.format.insertSpaces from the
-buffer visiting the item's scopeUri."
-  (when-let* ((section (plist-get item :section))
-              ((member section '("java.format.tabSize"
+buffer visiting PATH.  For `eglot-trx-add-configuration-handler'."
+  (when-let* (((member section '("java.format.tabSize"
                                  "java.format.insertSpaces")))
-              (scope (plist-get item :scopeUri))
-              (buffer (find-buffer-visiting (eglot-uri-to-path scope))))
-    (with-current-buffer buffer
-      (plist-get (eglot-trx-jdtls--formatting-options)
-                 (if (equal section "java.format.tabSize")
-                     :tabSize :insertSpaces)))))
+              (path)
+              (buffer (find-buffer-visiting path)))
+    (plist-get (eglot-trx-formatting-options buffer)
+               (if (equal section "java.format.tabSize")
+                   :tabSize :insertSpaces))))
 
-(cl-defmethod eglot-handle-request :around
-  (server (_method (eql workspace/configuration)) &key items)
-  "Answer jdtls's indentation settings that SERVER asks about in ITEMS.
-Values configured with `eglot-workspace-configuration' win."
-  (let ((result (cl-call-next-method)))
-    (when (and (vectorp result)
-               (eglot-trx-enabled-for-server-p 'jdtls/format-settings server))
-      (cl-loop for item across items
-               for i from 0
-               when (and (< i (length result)) (null (aref result i)))
-               do (aset result i (eglot-trx-jdtls--format-setting item))))
-    result))
+(eglot-trx-add-configuration-handler 'jdtls/format-settings
+                                     #'eglot-trx-jdtls--format-setting)
 
 (eglot-trx-define-extension jdtls/format-settings
   "Tell jdtls the buffer's indentation (java.format.tabSize, insertSpaces)."

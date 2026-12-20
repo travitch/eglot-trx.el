@@ -225,6 +225,26 @@ delete it."
       (should (string-search "public double getRadius()" (buffer-string)))
       (should (string-search "public void setName(String name)" (buffer-string))))))
 
+(ert-deftest eglot-trx-jdtls-itest-format-settings ()
+  "jdtls asks for the buffer's indentation, and indents generated code so."
+  (eglot-trx-jdtls-itest--with-project _dir
+    (setq-local c-basic-offset 3 indent-tabs-mode nil)
+    (let ((orig (symbol-function 'eglot-trx-jdtls--format-setting))
+          answers)
+      (cl-letf (((symbol-function 'eglot-trx-jdtls--format-setting)
+                 (lambda (&rest args)
+                   (let ((v (apply orig args)))
+                     (push (cons (nth 1 args) v) answers)
+                     v))))
+        (eglot-trx-jdtls-itest--choosing
+          (eglot-trx-jdtls-itest--goto "Circle extends")
+          (eglot-trx-jdtls-itest--execute "Generate toString()...")))
+      ;; jdtls asked through the shared workspace/configuration
+      ;; handler, and got the buffer's settings.
+      (should (member '("java.format.tabSize" . 3) answers))
+      (should (member '("java.format.insertSpaces" . t) answers))
+      (should (string-search "public String toString()" (buffer-string))))))
+
 (ert-deftest eglot-trx-jdtls-itest-extract-interface ()
   (eglot-trx-jdtls-itest--with-project dir
     (eglot-trx-jdtls-itest--goto "Circle extends")

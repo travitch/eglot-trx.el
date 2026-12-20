@@ -14,6 +14,7 @@
 (require 'eglot-trx-zuban)
 (require 'eglot-trx-jdtls)
 (require 'python)  ; For the derived-mode relationships of python-ts-mode.
+(require 'cc-mode)
 
 (defmacro eglot-trx-test--with-config (config &rest body)
   "Run BODY with `eglot-trx-extensions' bound to CONFIG.
@@ -131,6 +132,84 @@ plist and its major modes."
     (eglot-trx-test--with-server ("ty" '(:workspace (:fileOperations t))
                                   '(c-mode))
       (should-not (eglot-trx-enabled-for-server-p 'will-rename 'srv)))))
+
+;;;; Recognizing servers without serverInfo
+
+(defvar eglot-trx-test--command nil
+  "Command line of the fake server in the :server-p tests.")
+
+(eglot-trx-define-extension eglot-trx-test-by-command
+  "Test extension recognizing its server by its command."
+  :server-p (lambda (server) (eglot-trx-server-command-p server "tsls")))
+
+(eglot-trx-define-extension eglot-trx-test-by-either
+  "Test extension recognizing its server by name or command."
+  :servers '("named")
+  :server-p (lambda (server) (eglot-trx-server-command-p server "tsls")))
+
+(eglot-trx-define-extension eglot-trx-test-by-broken
+  "Test extension whose :server-p fails."
+  :server-p (lambda (_) (error "Boom")))
+
+(defmacro eglot-trx-test--with-command (&rest body)
+  "Run BODY with `srv' running `eglot-trx-test--command'."
+  (declare (indent 0) (debug t))
+  `(cl-letf (((symbol-function 'jsonrpc--process) (lambda (_) 'proc))
+             ((symbol-function 'process-command)
+              (lambda (_) eglot-trx-test--command))
+             ((symbol-function 'jsonrpc-name) (lambda (_) "srv")))
+     ,@body))
+
+(ert-deftest eglot-trx-test-server-p ()
+  (let ((warning-minimum-log-level :emergency)
+        (by-command (eglot-trx--extension 'eglot-trx-test-by-command))
+        (by-either (eglot-trx--extension 'eglot-trx-test-by-either)))
+    (eglot-trx-test--with-command
+      ;; No serverInfo: recognized by the command line.
+      (eglot-trx-test--with-server (nil nil '(fundamental-mode))
+        (let ((eglot-trx-test--command '("/usr/bin/tsls" "--stdio")))
+          (should (eq t (eglot-trx--usable-p by-command 'srv)))
+          (should (eq t (eglot-trx--usable-p by-either 'srv))))
+        (let ((eglot-trx-test--command '("other")))
+          (should (string-match-p
+                   "not recognized by :server-p), have unnamed server"
+                   (eglot-trx--usable-p by-command 'srv)))
+          (should (string-match-p
+                   "needs server named (or one recognized by :server-p), \
+have unnamed server"
+                   (eglot-trx--usable-p by-either 'srv)))
+          ;; A failing predicate does not match.
+          (should (stringp (eglot-trx--usable-p
+                            (eglot-trx--extension 'eglot-trx-test-by-broken)
+                            'srv)))))
+      ;; Either :servers or :server-p suffices.
+      (eglot-trx-test--with-server ("named" nil '(fundamental-mode))
+        (let ((eglot-trx-test--command '("other")))
+          (should (eq t (eglot-trx--usable-p by-either 'srv)))
+          (should (stringp (eglot-trx--usable-p by-command 'srv))))))))
+
+(ert-deftest eglot-trx-test-server-p-activation ()
+  (eglot-trx-test--with-config '((fundamental-mode eglot-trx-test-by-command))
+    (eglot-trx-test--with-command
+      (eglot-trx-test--with-server (nil nil '(fundamental-mode))
+        (with-temp-buffer
+          (cl-letf* ((buf (current-buffer))
+                     ((symbol-function 'eglot-current-server) (lambda () 'srv))
+                     ((symbol-function 'eglot-managed-p)
+                      (lambda () (eq (current-buffer) buf))))
+            (let ((eglot-trx-test--command '("tsls" "--stdio")))
+              (eglot-trx-mode 1)
+              (should (eglot-trx-active-p 'eglot-trx-test-by-command))
+              (should (eglot-trx-enabled-for-server-p
+                       'eglot-trx-test-by-command 'srv)))
+            (let ((eglot-trx-test--command '("other")))
+              (eglot-trx--refresh-all)
+              (should-not (eglot-trx-active-p 'eglot-trx-test-by-command))
+              (eglot-trx-status)
+              (with-current-buffer "*eglot-trx status*"
+                (should (string-match-p
+                         "eglot-trx-test-by-command +server not supported"
+                         (buffer-string)))))))))))
 
 ;;;; Initialization options
 
@@ -546,6 +625,174 @@ It is enough for `eglot-client-capabilities'."
       (eglot-trx-remove-client-command "my.cmd")
       (should-not eglot-trx--client-commands))))
 
+;;;; Workspace configuration
+
+(ert-deftest eglot-trx-test-configuration-lookup ()
+  (should (equal (eglot-trx--configuration-lookup
+                  '(:a (:b (:c 1))) '("a" "b" "c"))
+                 1))
+  (should (equal (eglot-trx--configuration-lookup
+                  '(:a.b (:c 2)) '("a" "b" "c"))
+                 2))
+  (should (equal (eglot-trx--configuration-lookup
+                  '(:a (:b (:c 1))) '("a" "b"))
+                 '(:c 1)))
+  (should-not (eglot-trx--configuration-lookup '(:a (:b 1)) '("a" "b" "c")))
+  (should-not (eglot-trx--configuration-lookup nil '("a")))
+  (should-not (eglot-trx--configuration-lookup (make-hash-table) '("a"))))
+
+(ert-deftest eglot-trx-test-configuration-handlers ()
+  (let ((eglot-trx--configuration-handlers nil)
+        (warning-minimum-log-level :emergency)
+        (enabled '(a b c))
+        calls)
+    (eglot-trx-add-configuration-handler
+     'a (lambda (server section path)
+          (push (list server section path) calls)
+          (and (equal section "x.y") 1)))
+    (eglot-trx-add-configuration-handler
+     'b (lambda (_ section _) (and (member section '("x.y" "x.z")) 2)))
+    (eglot-trx-add-configuration-handler 'c (lambda (&rest _) (error "Boom")))
+    (should (equal (mapcar #'car eglot-trx--configuration-handlers) '(a b c)))
+    (cl-flet ((ask ()
+                (eglot-handle-request
+                 'srv 'workspace/configuration
+                 :items [(:scopeUri "file:///p/a.ts" :section "x.y")
+                         (:scopeUri "file:///p/a.ts" :section "x.z")
+                         (:scopeUri "file:///p/u.ts" :section "x.z")
+                         (:section "top")
+                         (:section "x.w")
+                         (:section "nope")])))
+      (eglot-trx-test--with-config nil
+        (eglot-trx-mode 1)
+        (cl-letf (((symbol-function 'eglot--workspace-configuration-plist)
+                   (lambda (_ path)
+                     (if (equal path "/p/u.ts")
+                         '(:x (:z 9))
+                       '(:top 5 :x.w 7))))
+                  ((symbol-function 'eglot-trx-enabled-for-server-p)
+                   (lambda (name _) (memq name enabled))))
+          ;; Handlers answer what the configuration does not set; the
+          ;; configuration, including dotted sections, wins.  A
+          ;; failing handler is skipped.
+          (should (equal (ask) [1 2 9 5 7 nil]))
+          (should (member '(srv "x.y" "/p/a.ts") calls))
+          (should-not (member '(srv "x.z" "/p/u.ts") calls))
+          ;; Only handlers of extensions enabled for the server.
+          (setq enabled '(b))
+          (should (equal (ask) [2 2 9 5 7 nil]))
+          (setq enabled nil)
+          (should (equal (ask) [nil nil 9 5 7 nil]))
+          ;; With the mode off, only Eglot's answers.
+          (setq enabled '(a b c))
+          (eglot-trx-mode -1)
+          (should (equal (ask) [nil nil nil 5 7 nil])))))
+    ;; Registering again replaces, in place; removing.
+    (eglot-trx-add-configuration-handler 'a #'ignore)
+    (should (equal eglot-trx--configuration-handlers
+                   (list (cons 'a #'ignore)
+                         (assq 'b eglot-trx--configuration-handlers)
+                         (assq 'c eglot-trx--configuration-handlers))))
+    (eglot-trx-remove-configuration-handler 'b)
+    (should (equal (mapcar #'car eglot-trx--configuration-handlers) '(a c)))))
+
+(eglot-trx-define-extension eglot-trx-test-wsconf
+  "Test extension contributing workspace configuration."
+  :servers '("wsconf")
+  :workspace-configuration (lambda (_) '(:ts (:a 2 :b 3) :other t)))
+
+(eglot-trx-define-extension eglot-trx-test-wsconf-2
+  "Second test extension contributing workspace configuration."
+  :workspace-configuration (lambda (_) '(:ts (:b 4 :c 5))))
+
+(ert-deftest eglot-trx-test-workspace-configuration ()
+  (eglot-trx-test--with-config '((typescript-ts-mode eglot-trx-test-wsconf
+                                                     eglot-trx-test-wsconf-2))
+    (eglot-trx-mode 1)
+    (cl-letf (((symbol-function 'eglot--project)
+               (lambda (_) (cons 'transient temporary-file-directory))))
+      (eglot-trx-test--with-server ("wsconf" nil '(typescript-ts-mode))
+        (let ((eglot-workspace-configuration '(:ts (:a 1))))
+          ;; The user's values win, then the earlier extension's.
+          (should (equal (eglot--workspace-configuration-plist 'srv)
+                         '(:ts (:a 1 :b 3 :c 5) :other t)))
+          ;; workspace/configuration is answered from the merged
+          ;; configuration, dotted sections included.
+          (should (equal (eglot-handle-request
+                          'srv 'workspace/configuration
+                          :items [(:section "ts.a") (:section "ts.c")
+                                  (:section "other") (:section "ts")])
+                         [1 5 t (:a 1 :b 3 :c 5)]))
+          ;; And so is workspace/didChangeConfiguration.
+          (let (sent)
+            (cl-letf (((symbol-function 'jsonrpc-notify)
+                       (lambda (_ method params) (setq sent (list method params)))))
+              (eglot-signal-didChangeConfiguration 'srv))
+            (should (equal sent '(:workspace/didChangeConfiguration
+                                  (:settings (:ts (:a 1 :b 3 :c 5)
+                                              :other t)))))))
+        ;; A function as the user's configuration, returning an alist.
+        (let ((eglot-workspace-configuration (lambda (_) '((ts :b 0)))))
+          (should (equal (eglot--workspace-configuration-plist 'srv)
+                         '(:ts (:b 0 :a 2 :c 5) :other t))))
+        (let ((eglot-workspace-configuration nil))
+          (should (equal (eglot--workspace-configuration-plist 'srv)
+                         '(:ts (:a 2 :b 3 :c 5) :other t)))))
+      ;; Only extensions usable with the server contribute.
+      (eglot-trx-test--with-server ("other" nil '(typescript-ts-mode))
+        (let ((eglot-workspace-configuration nil))
+          (should (equal (eglot--workspace-configuration-plist 'srv)
+                         '(:ts (:b 4 :c 5))))))
+      ;; Only for the modes they are enabled for.
+      (eglot-trx-test--with-server ("wsconf" nil '(c-mode))
+        (let ((eglot-workspace-configuration '(:ts (:a 1))))
+          (should (equal (eglot--workspace-configuration-plist 'srv)
+                         '(:ts (:a 1))))))
+      ;; Turning the mode off removes the advice.
+      (eglot-trx-mode -1)
+      (should-not (advice-member-p #'eglot-trx--workspace-configuration-advice
+                                   'eglot--workspace-configuration-plist))
+      (eglot-trx-test--with-server ("wsconf" nil '(typescript-ts-mode))
+        (let ((eglot-workspace-configuration '(:ts (:a 1))))
+          (should (equal (eglot--workspace-configuration-plist 'srv)
+                         '(:ts (:a 1)))))))))
+
+;;;; Formatting options
+
+(defvar eglot-trx-test--offset 9
+  "Indentation step for `eglot-trx-test-formatting-options'.")
+
+(ert-deftest eglot-trx-test-formatting-options ()
+  (with-temp-buffer
+    (setq-local tab-width 5 indent-tabs-mode t)
+    (should (equal (eglot-trx-formatting-options)
+                   '(:tabSize 5 :insertSpaces :json-false)))
+    ;; `c-basic-offset' only counts in CC Mode buffers.
+    (let ((c-basic-offset 3))
+      (should (eql (eglot-trx-indent-offset) 5))))
+  (with-temp-buffer
+    (python-mode)
+    (setq-local python-indent-offset 2 indent-tabs-mode nil)
+    (should (equal (eglot-trx-formatting-options)
+                   '(:tabSize 2 :insertSpaces t)))
+    (let ((python (current-buffer)))
+      (with-temp-buffer
+        (should (equal (eglot-trx-formatting-options python)
+                       '(:tabSize 2 :insertSpaces t)))))
+    ;; A variable that is not an integer is skipped.
+    (setq-local python-indent-offset nil tab-width 6)
+    (should (eql (eglot-trx-indent-offset) 6))
+    (let ((eglot-trx-indent-offset-variables
+           '((python-base-mode . eglot-trx-test--unbound)
+             (prog-mode . eglot-trx-test--offset))))
+      (should (eql (eglot-trx-indent-offset) 9))))
+  (with-temp-buffer
+    (java-mode)
+    (setq-local c-basic-offset 3)
+    (should (eql (eglot-trx-indent-offset) 3))
+    (setq-local c-basic-offset 'set-from-style tab-width 7)
+    (should (eql (eglot-trx-indent-offset) 7))))
+
 ;;;; Code lenses
 
 (defmacro eglot-trx-test--with-lenses (lenses &rest body)
@@ -565,7 +812,8 @@ It is enough for `eglot-client-capabilities'."
     :command (:title ,title :command ,(or command "cmd") :arguments [])))
 
 (ert-deftest eglot-trx-test-code-lens-render ()
-  (let ((eglot-trx-code-lens-position 'above)
+  (let ((eglot-trx-code-lens-display 'above)
+        (eglot-trx-code-lens-indicator nil)
         (eglot-trx-code-lens-separator " | "))
     (eglot-trx-test--with-lenses
         (vector (eglot-trx-test--lens 1 7 "second")
@@ -593,7 +841,8 @@ It is enough for `eglot-client-capabilities'."
       (should-not (overlays-in (point-min) (point-max))))))
 
 (ert-deftest eglot-trx-test-code-lens-end-of-line ()
-  (let ((eglot-trx-code-lens-position 'end-of-line))
+  (let ((eglot-trx-code-lens-display 'end-of-line)
+        (eglot-trx-code-lens-indicator nil))
     (eglot-trx-test--with-lenses (vector (eglot-trx-test--lens 0 0 "run"))
       (let ((o (car eglot-trx-code-lens--overlays)))
         (should (= (overlay-start o) (save-excursion (goto-char (point-min))
@@ -622,6 +871,166 @@ It is enough for `eglot-client-capabilities'."
         (forward-line 1)
         (eglot-trx-code-lens-execute))
       (should (equal executed '("c3" "c2"))))))
+
+(defun eglot-trx-test--range-lens (start end title)
+  "Return a CodeLens from START to END, (LINE . CHAR) pairs, with TITLE."
+  `(:range (:start (:line ,(car start) :character ,(cdr start))
+            :end (:line ,(car end) :character ,(cdr end)))
+    :command (:title ,title :command "cmd" :arguments [])))
+
+(defun eglot-trx-test--lens-titles-at (line col)
+  "Return the titles of the lenses that apply at LINE (from 0) and COL."
+  (goto-char (point-min))
+  (forward-line line)
+  (move-to-column col)
+  (mapcar #'eglot-trx-code-lens--title (eglot-trx-code-lens--at-point)))
+
+(ert-deftest eglot-trx-test-code-lens-at-point ()
+  (let ((eglot-trx-code-lens-display 'eldoc)
+        (eglot-trx-code-lens-indicator nil))
+    (eglot-trx-test--with-lenses
+        (vector (eglot-trx-test--range-lens '(0 . 0) '(2 . 5) "outer")
+                (eglot-trx-test--range-lens '(1 . 4) '(1 . 5) "inner"))
+      ;; The lenses of the line win; elsewhere, the lens whose range
+      ;; contains point.
+      (should (equal (eglot-trx-test--lens-titles-at 0 3) '("outer")))
+      (should (equal (eglot-trx-test--lens-titles-at 1 0) '("inner")))
+      (should (equal (eglot-trx-test--lens-titles-at 2 2) '("outer")))
+      (should-not (eglot-trx-test--lens-titles-at 2 8)))
+    ;; Of nested ranges, the innermost (latest) one wins.
+    (eglot-trx-test--with-lenses
+        (vector (eglot-trx-test--range-lens '(0 . 0) '(2 . 9) "outer")
+                (eglot-trx-test--range-lens '(1 . 4) '(2 . 9) "mid")
+                (eglot-trx-test--range-lens '(1 . 7) '(1 . 8) "inner"))
+      (should (equal (eglot-trx-test--lens-titles-at 2 2) '("mid" "inner")))
+      ;; No overlays besides those of the indicators (none here).
+      (should-not eglot-trx-code-lens--overlays))))
+
+(ert-deftest eglot-trx-test-code-lens-defun-extent ()
+  "A lens on a defun's line applies to the whole defun."
+  (with-temp-buffer
+    (emacs-lisp-mode)
+    (insert "(defun a ()\n  1)\n\n(defun b ()\n  2)\n")
+    (cl-flet ((pos (line col) (save-excursion (goto-char (point-min))
+                                              (forward-line line)
+                                              (+ (point) col))))
+      (should (= (eglot-trx-code-lens--defun-end (pos 0 1)) (pos 2 0)))
+      (should (= (eglot-trx-code-lens--defun-end (pos 3 7)) (pos 5 0)))
+      ;; Not on a defun's line: none (not the next defun).
+      (should-not (eglot-trx-code-lens--defun-end (pos 2 0)))
+      (setq eglot-trx--active '(code-lens))
+      (let ((eglot-trx-code-lens-indicator nil))
+        (cl-letf (((symbol-function 'eglot-trx-server-capable) #'ignore))
+          (eglot-trx-code-lens--apply
+           'srv (vector (eglot-trx-test--lens 0 1 "run a")) 'token)))
+      (should (equal (eglot-trx-test--lens-titles-at 1 2) '("run a")))
+      (should-not (eglot-trx-test--lens-titles-at 3 2))))
+  ;; Without defuns, the range alone counts.
+  (with-temp-buffer
+    (insert "fn a() {\n  1\n}\n")
+    (should-not (eglot-trx-code-lens--defun-end 1))))
+
+(ert-deftest eglot-trx-test-code-lens-eldoc ()
+  (let ((eglot-trx-code-lens-display 'eldoc)
+        (eglot-trx-code-lens-separator " | "))
+    (eglot-trx-test--with-lenses
+        (vector (eglot-trx-test--lens 1 4 "first")
+                (eglot-trx-test--lens 1 7 "second"))
+      (let (docs)
+        (goto-char (point-min))
+        (should-not (eglot-trx-code-lens--eldoc (lambda (d &rest _)
+                                                  (push d docs))))
+        (forward-line 1)
+        (should (eglot-trx-code-lens--eldoc (lambda (d &rest _)
+                                              (push d docs))))
+        (should (equal docs '("first | second")))
+        (should (eq (get-text-property 0 'face (car docs))
+                    'eglot-trx-code-lens))
+        ;; Silent when lenses are displayed otherwise.
+        (let ((eglot-trx-code-lens-display 'above))
+          (should-not (eglot-trx-code-lens--eldoc #'ignore)))))))
+
+(ert-deftest eglot-trx-test-code-lens-indicator ()
+  (let ((eglot-trx-code-lens-display 'eldoc)
+        (eglot-trx-code-lens-indicator 'left-margin)
+        (eglot-trx-code-lens-indicator-string "*"))
+    (eglot-trx-test--with-lenses
+        (vector (eglot-trx-test--lens 1 4 "first")
+                (eglot-trx-test--lens 1 7 "second")
+                (eglot-trx-test--lens 2 0 "third"))
+      (let* ((ovs (sort (copy-sequence eglot-trx-code-lens--overlays)
+                        :key #'overlay-start))
+             (display (get-text-property
+                       0 'display (overlay-get (car ovs) 'before-string))))
+        (should (equal (mapcar (lambda (o) (line-number-at-pos
+                                            (overlay-start o)))
+                               ovs)
+                       '(2 3)))
+        (should (equal (car display) '(margin left-margin)))
+        (should (equal (substring-no-properties (cadr display)) "*"))
+        (should (equal (mapcar #'eglot-trx-code-lens--title
+                               (get-text-property 0 'eglot-trx-code-lens-group
+                                                  (cadr display)))
+                       '("first" "second")))
+        ;; Clicking the marker runs a lens of its line.
+        (let (executed)
+          (cl-letf (((symbol-function 'eglot--current-server-or-lose)
+                     (lambda () 'srv))
+                    ((symbol-function 'eglot-execute)
+                     (lambda (_ cmd) (push (plist-get cmd :title) executed)))
+                    ((symbol-function 'completing-read)
+                     (lambda (&rest _) "second")))
+            (eglot-trx-code-lens-mouse-execute
+             `(mouse-1 (,(selected-window) left-margin (0 . 0) 0
+                        (,(cadr display) . 0) ,(overlay-start (car ovs))))))
+          (should (equal executed '("second")))))
+      ;; Above the line, the marker follows the newline.
+      (let ((eglot-trx-code-lens-display 'above))
+        (eglot-trx-code-lens--render)
+        (let ((s (overlay-get (car eglot-trx-code-lens--overlays)
+                              'before-string)))
+          (should (= (length eglot-trx-code-lens--overlays) 2))
+          (should (get-text-property (1- (length s)) 'display s))
+          (should (string-suffix-p "\n " (substring-no-properties s)))))
+      ;; The margin is widened, then given back.
+      (setq-local left-margin-width 2)
+      (eglot-trx-code-lens--margin-setup)
+      (eglot-trx-code-lens--margin-setup)
+      (should (= left-margin-width 3))
+      (eglot-trx-code-lens--margin-teardown)
+      (should (= left-margin-width 2))
+      (let ((eglot-trx-code-lens-indicator nil))
+        (eglot-trx-code-lens--margin-setup)
+        (should (= left-margin-width 2))
+        (eglot-trx-code-lens--render)
+        (should-not eglot-trx-code-lens--overlays)))))
+
+(ert-deftest eglot-trx-test-code-lens-header-line ()
+  (let ((eglot-trx-code-lens-display 'header-line)
+        (eglot-trx-code-lens-indicator nil))
+    (eglot-trx-test--with-lenses (vector (eglot-trx-test--lens 1 4 "first"))
+      (dolist (format '(nil "X" (:eval "Y")))
+        (setq-local header-line-format format)
+        (eglot-trx-code-lens--header-line-setup)
+        (eglot-trx-code-lens--header-line-setup)
+        (should (equal header-line-format
+                       (append (and format (list format))
+                               (list eglot-trx-code-lens--header-line-format))))
+        (should (memq #'eglot-trx-code-lens--header-line-update
+                      post-command-hook))
+        (eglot-trx-code-lens--header-line-teardown)
+        (should (equal header-line-format format))
+        (should-not (memq #'eglot-trx-code-lens--header-line-update
+                          post-command-hook)))
+      (set-window-buffer nil (current-buffer))
+      (set-window-point nil (point-min))
+      (should (equal (eglot-trx-code-lens--header-line) ""))
+      (set-window-point nil (save-excursion (goto-char (point-min))
+                                            (forward-line 1)
+                                            (point)))
+      (let ((s (eglot-trx-code-lens--header-line)))
+        (should (equal (substring-no-properties s) "first"))
+        (should (get-text-property 0 'eglot-trx-code-lens s))))))
 
 ;;;; Semantic tokens
 
@@ -1088,34 +1497,37 @@ Type checking: enabled\nErrors in this file: reported\n"))
 (ert-deftest eglot-trx-test-jdtls-format-settings ()
   (let ((source (generate-new-buffer " *java*")))
     (unwind-protect
-        (cl-letf (((symbol-function 'eglot--workspace-configuration-plist)
-                   (lambda (&rest _) '(:java.format.insertSpaces :json-false)))
-                  ((symbol-function 'eglot-trx-enabled-for-server-p)
-                   (lambda (name _) (eq name 'jdtls/format-settings)))
-                  ((symbol-function 'find-buffer-visiting)
-                   (lambda (f) (and (equal f "/p/A.java") source)))
-                  ((symbol-function 'eglot-trx-jdtls--indent-offset)
-                   (lambda () 3)))
-          (with-current-buffer source (setq-local indent-tabs-mode nil))
-          (should (equal (eglot-handle-request
-                          'srv 'workspace/configuration
-                          :items [(:scopeUri "file:///p/A.java"
-                                   :section "java.format.tabSize")
-                                  (:scopeUri "file:///p/A.java"
-                                   :section "java.format.insertSpaces")
-                                  (:scopeUri "file:///p/B.java"
-                                   :section "java.format.tabSize")
-                                  (:section "java.home")])
-                         ;; The user's insertSpaces wins.
-                         [3 :json-false nil nil]))
-          ;; Not enabled: Eglot's answer.
-          (cl-letf (((symbol-function 'eglot-trx-enabled-for-server-p)
-                     #'ignore))
+        (eglot-trx-test--with-config '((java-ts-mode jdtls/format-settings))
+          (eglot-trx-mode 1)
+          (cl-letf (((symbol-function 'eglot--workspace-configuration-plist)
+                     (lambda (&rest _)
+                       '(:java.format.insertSpaces :json-false)))
+                    ((symbol-function 'eglot-trx-enabled-for-server-p)
+                     (lambda (name _) (eq name 'jdtls/format-settings)))
+                    ((symbol-function 'find-buffer-visiting)
+                     (lambda (f) (and (equal f "/p/A.java") source)))
+                    ((symbol-function 'eglot-trx-indent-offset)
+                     (lambda (&optional _) 3)))
+            (with-current-buffer source (setq-local indent-tabs-mode nil))
             (should (equal (eglot-handle-request
                             'srv 'workspace/configuration
                             :items [(:scopeUri "file:///p/A.java"
-                                     :section "java.format.tabSize")])
-                           [nil]))))
+                                     :section "java.format.tabSize")
+                                    (:scopeUri "file:///p/A.java"
+                                     :section "java.format.insertSpaces")
+                                    (:scopeUri "file:///p/B.java"
+                                     :section "java.format.tabSize")
+                                    (:section "java.home")])
+                           ;; The user's insertSpaces wins.
+                           [3 :json-false nil nil]))
+            ;; Not enabled: Eglot's answer.
+            (cl-letf (((symbol-function 'eglot-trx-enabled-for-server-p)
+                       #'ignore))
+              (should (equal (eglot-handle-request
+                              'srv 'workspace/configuration
+                              :items [(:scopeUri "file:///p/A.java"
+                                       :section "java.format.tabSize")])
+                             [nil])))))
       (kill-buffer source))))
 
 (ert-deftest eglot-trx-test-jdtls-semtok-setup ()

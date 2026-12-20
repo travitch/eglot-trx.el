@@ -52,7 +52,7 @@ and why any that aren't are inactive.
 | ~workspace-diagnostics~ | =workspace/diagnostic=                     | ~eglot-trx-workspace-diagnostics~                                |
 | ~diagnostic-docs~       | Diagnostic =codeDescription=               | ~eglot-trx-browse-diagnostic-docs~                               |
 | ~diagnostic-refresh~    | =workspace/diagnostic/refresh=             |                                                                  |
-| ~code-lens~             | =textDocument/codeLens=                    | Click a lens, or ~eglot-trx-code-lens-execute~ on its line       |
+| ~code-lens~             | =textDocument/codeLens=                    | Click a lens or its marker, or ~eglot-trx-code-lens-execute~     |
 | ~docview~               | Hover, definition, and more                | ~eglot-trx-docview-toggle~; see [[*Documentation view][Documentation view]]             |
 
 - *folding*: makes ~hs-minor-mode~ fold the server's ranges instead of what
@@ -80,13 +80,34 @@ and why any that aren't are inactive.
   diagnostic documentation links. This extension does, and the command opens
   the link (e.g. https://ty.dev/rules#unresolved-reference).
 - *code-lens*: shows the server's code lenses ("Run Test", "3 implementations")
-  in the face ~eglot-trx-code-lens~, on a line above the code they are about,
-  or at the end of its line if ~eglot-trx-code-lens-position~ is
-  ~end-of-line~. Lenses are updated after each change Eglot sends the server,
-  and resolved when the server sends them without a command. Running a lens
-  runs its command with ~eglot-execute~; commands the server expects the client
-  to implement need an extension that handles them, such as
-  ~rust-analyzer/code-lens~.
+  in the face ~eglot-trx-code-lens~. The lenses that /apply at point/ are those
+  on its line or, if there are none, those of the innermost lens whose range
+  contains point. Servers often give a lens only the range of a function's
+  name, so a lens's range is extended to the end of the defun on its line
+  (as the major mode's ~end-of-defun~ sees it): inside a test function, its
+  "Run Test" applies. How they are shown depends on
+  ~eglot-trx-code-lens-display~:
+  - ~eldoc~ (the default): the lenses that apply at point are shown by ElDoc,
+    after Eglot's documentation, in the echo area or wherever
+    ~eldoc-display-functions~ shows it (~eldoc-doc-buffer~, eldoc-box, ...).
+  - ~above~: on a line above the code they are about.
+  - ~end-of-line~: at the end of that line.
+  - ~header-line~: the lenses that apply at point, in the header line.
+  Lines with lenses are also marked in the left margin with
+  ~eglot-trx-code-lens-indicator-string~ (in the face
+  ~eglot-trx-code-lens-indicator~). Hovering over the marker lists the line's
+  lenses, and clicking it runs one. Set ~eglot-trx-code-lens-indicator~ to
+  ~right-margin~ to use the other margin (if Flymake uses the left one in a
+  terminal, say), or to nil for no markers. The margin is widened by the
+  marker's width while the extension is active. Set these options with
+  Customize or ~setopt~ to update buffers already showing lenses.
+
+  Lenses are updated after each change Eglot sends the server, and resolved
+  when the server sends them without a command. Click a lens (or a margin
+  marker), or use ~eglot-trx-code-lens-execute~, to run a lens that applies at
+  point. Running a lens runs its command with ~eglot-execute~; commands the
+  server expects the client to implement need an extension that handles them,
+  such as ~rust-analyzer/code-lens~.
 - *diagnostic-refresh*: servers that send diagnostics on request (pull
   diagnostics) ask the client to request them again when they become out of
   date, for instance rust-analyzer once it has indexed the project. Eglot

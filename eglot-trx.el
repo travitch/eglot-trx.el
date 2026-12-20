@@ -62,6 +62,7 @@
 (require 'eglot)
 (require 'jsonrpc)
 (require 'project)
+(require 'xref)
 
 (defgroup eglot-trx nil
   "Unobtrusive extensions for Eglot."
@@ -270,6 +271,28 @@ must be enabled for one of SERVER's major modes."
                            (eglot--major-modes server))))
               (ext (eglot-trx--extension name t)))
     (eq t (eglot-trx--usable-p ext server))))
+
+(defun eglot-trx-show-locations (response what)
+  "Go to the Location or LocationLinks in RESPONSE, a request result.
+RESPONSE may be a single location, a vector or a list of them.  With
+several, let the user choose.  WHAT describes them in messages."
+  (let* ((locs (cond ((vectorp response) (append response nil))
+                     ((and (consp response) (keywordp (car response)))
+                      (list response))
+                     (t response)))
+         (xrefs (eglot--collecting-xrefs (collect)
+                  (dolist (loc locs)
+                    (collect (eglot--xref-make-match
+                              what
+                              (or (plist-get loc :targetUri)
+                                  (plist-get loc :uri))
+                              (or (plist-get loc :targetSelectionRange)
+                                  (plist-get loc :range))))))))
+    (unless xrefs (user-error "No %s found" what))
+    (xref-push-marker-stack)
+    (funcall xref-show-definitions-function (lambda () xrefs)
+             `((window . ,(selected-window))
+               (display-action)))))
 
 (defun eglot-trx-server-command-p (server program)
   "Non-nil if SERVER's command line runs the executable PROGRAM.

@@ -17,7 +17,7 @@ compile:
 test: compile
 	$(EASK) test ert $(UNIT_TESTS)
 
-# Runs against real language servers (ty, zuban, rust-analyzer); tests for a
+# Runs against real language servers (ty, zuban, rust-analyzer, jdtls); tests for a
 # server that is not installed are skipped.
 test-integration: compile
 	$(EASK) test ert $(INTEGRATION_TESTS)

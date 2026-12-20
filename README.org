@@ -25,8 +25,13 @@ Requires Emacs 31.1 and Eglot 1.24 or later.
     'folding 'selection-range 'will-rename 'diagnostic-refresh 'code-lens 'docview
     'rust-analyzer/code-lens 'rust-analyzer/semantic-tokens 'rust-analyzer/commands
     'rust-analyzer/debug 'rust-analyzer/runnables 'rust-analyzer/server-status)
+  (eglot-trx-enable '(java-mode java-ts-mode)
+    'folding 'selection-range 'will-rename 'code-lens
+    'jdtls/semantic-tokens 'jdtls/class-files 'jdtls/code-lens 'jdtls/prompts
+    'jdtls/status 'jdtls/commands 'jdtls/format-settings)
   (keymap-set eglot-mode-map "C-c e t" 'eglot-trx-command-map)
-  (keymap-set eglot-trx-command-map "R" 'eglot-trx-rust-analyzer-command-map))
+  (keymap-set eglot-trx-command-map "R" 'eglot-trx-rust-analyzer-command-map)
+  (keymap-set eglot-trx-command-map "J" 'eglot-trx-jdtls-command-map))
 #+end_src
 
 ~eglot-trx-enable~ takes a major mode, a list of major modes, or ~t~ (meaning
@@ -292,6 +297,96 @@ Notes:
   ~eglot-trx-rust-analyzer-show-busy~ to nil to only see problems.
 - rust-analyzer is recognized by its command line, so =rustup run stable
   rust-analyzer= works too.
+
+** jdtls
+
+For the Eclipse JDT language server.
+
+| Extension               | Effect                                                                                                         |
+|-------------------------+----------------------------------------------------------------------------------------------------------------|
+| ~jdtls/semantic-tokens~ | Fontifies jdtls's non-standard tokens: records, record components, annotation members; modifiers such as =private= or =constructor= get faces you can customize. |
+| ~jdtls/class-files~     | Visits classes of the JDK and of jars (=jdt://= URIs) in read-only buffers that jdtls manages, so you can keep navigating from there. |
+| ~jdtls/code-lens~       | "N references" and "N implementations" lenses, and the client commands they run (use with ~code-lens~).       |
+| ~jdtls/prompts~         | The code actions jdtls only offers to clients that can prompt (see below).                                     |
+| ~jdtls/status~          | Shows in the mode line while jdtls starts (=jdtls:45%=) or when it has a problem (=jdtls:error=, =jdtls:warning=). |
+| ~jdtls/commands~        | Build the workspace, reload the build configuration, copy the classpath, go to the super implementation, project info. |
+| ~jdtls/format-settings~ | Tells jdtls the buffer's indentation, so code it generates is indented like the rest of the file.             |
+
+~jdtls/prompts~ adds these code actions, asking with the minibuffer:
+- Generate constructors, =hashCode()= and =equals()=, =toString()=, delegate
+  methods; override or implement methods; choose the fields to generate
+  getters and setters for.
+- Organize imports asks which class is meant when a name is ambiguous
+  (=java.util.List= or =java.awt.List=).
+- Extract method, variable, constant or field, then rename the new name;
+  with nothing selected, choose among the expressions around point.
+  Assign to a variable or field, invert a boolean variable, convert an
+  anonymous class to a nested one.
+- Extract an interface; move a class to another package, or a member or
+  type to another class.
+
+When choosing several items, separate them with =;= (so that signatures
+can contain commas); =*= chooses all, and an empty answer the preselected
+items.
+
+The commands are in ~eglot-trx-jdtls-command-map~:
+
+| Key | Command                                 |                                                            |
+|-----+-----------------------------------------+------------------------------------------------------------|
+| =b= | ~eglot-trx-jdtls-build-workspace~       | Build incrementally (=C-u=: rebuild everything)            |
+| =r= | ~eglot-trx-jdtls-reload-project~        | Reload =pom.xml= or =build.gradle= (=C-u=: all projects)   |
+| =c= | ~eglot-trx-jdtls-copy-classpath~        | Copy the runtime classpath (=C-u=: the test classpath)     |
+| =s= | ~eglot-trx-jdtls-super-implementation~  | Go to the method that the method at point overrides        |
+| =i= | ~eglot-trx-jdtls-project-info~          | Projects, source paths, classpath and JDKs jdtls knows of  |
+
+The project commands also work from buffers that Eglot does not manage,
+such as =pom.xml=, using the jdtls server of the buffer's project.
+
+~eglot-trx-jdtls-contact~ builds the command that starts jdtls. It adds a
+Lombok agent (~eglot-trx-jdtls-lombok~: by default the newest Lombok in
+=~/.m2= or =~/.gradle=), the JVM arguments in ~eglot-trx-jdtls-jvm-args~,
+and passes the jars of ~eglot-trx-jdtls-bundles~ that exist (missing ones
+are reported) along with ~eglot-trx-jdtls-initialization-options~:
+
+#+begin_src emacs-lisp
+(setq eglot-trx-jdtls-jvm-args '("-XX:+UseZGC")
+      eglot-trx-jdtls-bundles
+      '("~/.emacs.d/java-debug/com.microsoft.java.debug.plugin-*.jar")
+      eglot-trx-jdtls-initialization-options
+      '(:settings (:java (:contentProvider (:preferred "fernflower")))))
+(add-to-list 'eglot-server-programs
+             '((java-mode java-ts-mode) . eglot-trx-jdtls-contact))
+(eglot-trx-enable '(java-mode java-ts-mode)
+  'folding 'selection-range 'will-rename 'code-lens
+  'jdtls/semantic-tokens 'jdtls/class-files 'jdtls/code-lens
+  'jdtls/prompts 'jdtls/status 'jdtls/commands 'jdtls/format-settings)
+#+end_src
+
+Notes:
+- ~jdtls/class-files~, ~jdtls/code-lens~ and ~jdtls/prompts~ send
+  initialization options, so restart a running server (=M-x
+  eglot-reconnect=). They are merged with your own options, which win.
+- Class files are shown from a private temporary directory; nothing is
+  written there, the source is fetched from jdtls when the file is visited,
+  and =g= (~revert-buffer~) fetches it again. Whether you see the real
+  source or decompiled code depends on jdtls finding a source jar, and on
+  its =java.contentProvider.preferred= setting. Remove any =jdt://= handler
+  of your own from ~file-name-handler-alist~.
+- The lenses are configured with ~eglot-trx-jdtls-references-code-lens~ and
+  ~eglot-trx-jdtls-implementations-code-lens~. They are sent as
+  initialization options; settings in ~eglot-workspace-configuration~ are
+  applied on top of them, and a =:referencesCodeLens= or
+  =:implementationCodeLens= set there overrides them.
+- jdtls asks for the indentation of a file with =java.format.tabSize= and
+  =java.format.insertSpaces=; ~jdtls/format-settings~ answers from the
+  buffer's indentation offset (~java-ts-mode-indent-offset~ or
+  ~c-basic-offset~) and ~indent-tabs-mode~. Values you set in
+  ~eglot-workspace-configuration~ win.
+- Eglot handles jdtls's long-standing quirks itself now: you do not need to
+  handle =java.apply.workspaceEdit= (jdtls no longer sends it) or define a
+  method of the obsolete ~eglot-execute-command~.
+- jdtls is recognized by its name once started, and before that by its
+  command line (the =jdtls= launcher, or =java= with the Equinox launcher jar).
 
 * Writing extensions
 

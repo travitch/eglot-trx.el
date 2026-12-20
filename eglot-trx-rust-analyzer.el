@@ -246,24 +246,6 @@ the buffer.  Return the buffer."
     (display-buffer buf)
     buf))
 
-(defun eglot-trx-rust-analyzer--show-locations (response what)
-  "Go to the Location or LocationLinks in RESPONSE, a request result.
-With several, let the user choose.  WHAT describes them in messages."
-  (let* ((locs (cond ((vectorp response) (append response nil))
-                     (response (list response))))
-         (xrefs (eglot--collecting-xrefs (collect)
-                  (dolist (loc locs)
-                    (collect (eglot--xref-make-match
-                              what
-                              (or (plist-get loc :targetUri)
-                                  (plist-get loc :uri))
-                              (or (plist-get loc :targetSelectionRange)
-                                  (plist-get loc :range))))))))
-    (unless xrefs (user-error "No %s found" what))
-    (xref-push-marker-stack)
-    (funcall xref-show-definitions-function (lambda () xrefs)
-             `((window . ,(selected-window))
-               (display-action)))))
 
 ;;;; rust-analyzer/commands
 
@@ -332,7 +314,7 @@ WEB, open the documentation on the web."
   (interactive)
   (eglot-trx-rust-analyzer--require 'rust-analyzer/commands
                                     :experimental :openCargoToml)
-  (eglot-trx-rust-analyzer--show-locations
+  (eglot-trx-show-locations
    (eglot-trx-rust-analyzer--request
     :experimental/openCargoToml
     `(:textDocument ,(eglot--TextDocumentIdentifier)))
@@ -344,7 +326,7 @@ For a crate root, go to where crates depending on it are declared."
   (interactive)
   (eglot-trx-rust-analyzer--require 'rust-analyzer/commands
                                     :experimental :parentModule)
-  (eglot-trx-rust-analyzer--show-locations
+  (eglot-trx-show-locations
    (eglot-trx-rust-analyzer--request
     :experimental/parentModule (eglot-trx-rust-analyzer--position-params))
    "parent module"))
@@ -354,7 +336,7 @@ For a crate root, go to where crates depending on it are declared."
   (interactive)
   (eglot-trx-rust-analyzer--require 'rust-analyzer/commands
                                     :experimental :childModules)
-  (eglot-trx-rust-analyzer--show-locations
+  (eglot-trx-show-locations
    (eglot-trx-rust-analyzer--request
     :experimental/childModules (eglot-trx-rust-analyzer--position-params))
    "child module"))
@@ -611,11 +593,11 @@ runs it again."
 
 (defun eglot-trx-rust-analyzer--show-references (_server args)
   "Handle rust-analyzer.showReferences: ARGS is (URI POSITION LOCATIONS)."
-  (eglot-trx-rust-analyzer--show-locations (nth 2 args) "reference"))
+  (eglot-trx-show-locations (nth 2 args) "reference"))
 
 (defun eglot-trx-rust-analyzer--goto-location (_server args)
   "Handle rust-analyzer.gotoLocation: ARGS is (LOCATION-LINK)."
-  (eglot-trx-rust-analyzer--show-locations (car args) "location"))
+  (eglot-trx-show-locations (car args) "location"))
 
 (defconst eglot-trx-rust-analyzer--client-commands
   '(("rust-analyzer.runSingle" . eglot-trx-rust-analyzer--run-single)

@@ -12,6 +12,7 @@
 (require 'eglot-trx-ty)
 (require 'eglot-trx-rust-analyzer)
 (require 'eglot-trx-zuban)
+(require 'eglot-trx-jdtls)
 (require 'python)  ; For the derived-mode relationships of python-ts-mode.
 
 (defmacro eglot-trx-test--with-config (config &rest body)
@@ -828,6 +829,352 @@ Type checking: enabled\nErrors in this file: reported\n"))
             (should (= 4 (button-get b 'beg)))
             (should (= 5 (button-get b 'end)))))
       (kill-buffer source))))
+
+;;;; jdtls
+
+(defmacro eglot-trx-test--as-jdtls (&rest body)
+  "Run BODY with the fake server `srv' looking like jdtls."
+  (declare (indent 0) (debug t))
+  `(cl-letf (((symbol-function 'eglot--server-info)
+              (lambda (_) '(:name "JDT Language Server (Standard)")))
+             ((symbol-function 'jsonrpc--process) (lambda (_) 'proc))
+             ((symbol-function 'process-command)
+              (lambda (_) '("/opt/bin/jdtls" "--jvm-arg=-Xmx1G"))))
+     ,@body))
+
+(ert-deftest eglot-trx-test-jdtls-extensions-registered ()
+  (dolist (name '(jdtls/semantic-tokens jdtls/class-files jdtls/code-lens
+                  jdtls/prompts jdtls/status jdtls/commands
+                  jdtls/format-settings))
+    (should (eglot-trx-extension-p (eglot-trx--extension name))))
+  (should (eq (eglot-trx--feature-for 'jdtls/status) 'eglot-trx-jdtls)))
+
+(ert-deftest eglot-trx-test-jdtls-server-p ()
+  (cl-letf (((symbol-function 'eglot--server-info) (lambda (_) nil))
+            ((symbol-function 'jsonrpc--process) (lambda (_) 'proc))
+            ((symbol-function 'process-command)
+             (lambda (_) '("java" "-jar" "/x/plugins/org.eclipse.equinox.launcher_1.7.jar"))))
+    (should (eglot-trx-jdtls--server-p 'srv))
+    (cl-letf (((symbol-function 'process-command) (lambda (_) '("clangd"))))
+      (should-not (eglot-trx-jdtls--server-p 'srv))))
+  (eglot-trx-test--as-jdtls
+    (should (eglot-trx-jdtls--server-p 'srv))))
+
+(ert-deftest eglot-trx-test-jdtls-init-options ()
+  "Options of several extensions and the user's combine."
+  (eglot-trx-test--with-config '((java-ts-mode jdtls/class-files jdtls/prompts
+                                               jdtls/code-lens))
+    (eglot-trx-mode 1)
+    (eglot-trx-test--as-jdtls
+      (cl-letf (((symbol-function 'eglot--major-modes)
+                 (lambda (_) '(java-ts-mode)))
+                ((symbol-function 'eglot--saved-initargs)
+                 (lambda (_)
+                   '(:initializationOptions
+                     (:extendedClientCapabilities (:classFileContentsSupport
+                                                   :json-false)
+                      :settings (:java (:format (:enabled t)))
+                      :bundles ["/b.jar"])))))
+        (let* ((opts (eglot-initialization-options 'srv))
+               (ext (plist-get opts :extendedClientCapabilities))
+               (java (plist-get (plist-get opts :settings) :java)))
+          ;; The user's value wins; the extensions' are added.
+          (should (eq (plist-get ext :classFileContentsSupport) :json-false))
+          (should (eq (plist-get ext :generateToStringPromptSupport) t))
+          (should (eq (plist-get ext :executeClientCommandSupport) t))
+          (should (equal (plist-get java :format) '(:enabled t)))
+          (should (equal (plist-get java :referencesCodeLens) '(:enabled t)))
+          (should (equal (plist-get java :implementationCodeLens) "all"))
+          (should (equal (plist-get opts :bundles) ["/b.jar"])))))))
+
+(ert-deftest eglot-trx-test-jdtls-class-file-name ()
+  (should (equal (eglot-trx-jdtls--class-file-name
+                  "jdt://contents/java.base/java.lang/String.java?=p/%5C/jdk%3Cjava.lang%28String.class")
+                 "String.java"))
+  (should (equal (eglot-trx-jdtls--class-file-name
+                  "jdt://contents/rt.jar/java.util/Map%24Entry.class?=x")
+                 "Map$Entry.java"))
+  (should (equal (eglot-trx-jdtls--class-file-name
+                  "jdt://jarentry/META-INF/MANIFEST.MF?=x")
+                 "MANIFEST.MF"))
+  (should (equal (eglot-trx-jdtls--class-file-name "jdt://contents/")
+                 "Unknown.java")))
+
+(ert-deftest eglot-trx-test-jdtls-class-files ()
+  "jdt:// URIs map to files that are visited with the server's source."
+  (let ((eglot-trx-jdtls--class-files (make-hash-table :test #'equal))
+        (eglot-trx-jdtls--class-file-root nil)
+        (uri "jdt://contents/java.base/java.lang/String.java?=a%3Cb")
+        (requests nil)
+        (auto-mode-alist nil))
+    (eglot-trx-jdtls--class-files-setup)
+    (unwind-protect
+        (eglot-trx-test--as-jdtls
+          (cl-letf (((symbol-function 'eglot-current-server) (lambda () 'srv))
+                    ((symbol-function 'jsonrpc-running-p) (lambda (_) t))
+                    ((symbol-function 'eglot--project)
+                     (lambda (_) '(transient . "/proj/")))
+                    ((symbol-function 'eglot--maybe-activate-editing-mode)
+                     #'ignore)
+                    ((symbol-function 'eglot-trx-server-capable)
+                     (lambda (_ &rest caps)
+                       (equal caps '(:workspace :textDocumentContent))))
+                    ((symbol-function 'eglot-trx-jdtls--request)
+                     (lambda (_ method params)
+                       (push (cons method params) requests)
+                       '(:text "public final class String {}\n"))))
+            (let* ((file (eglot-uri-to-path uri))
+                   (dir (file-name-directory file)))
+              (should (equal (file-name-nondirectory file) "String.java"))
+              (should (string-prefix-p eglot-trx-jdtls--class-file-root file))
+              (should (file-directory-p dir))
+              ;; Stable, and mapped back.
+              (should (equal (eglot-uri-to-path uri) file))
+              (should (equal (eglot-path-to-uri file) uri))
+              ;; Other URIs are left to Eglot.
+              (cl-letf (((symbol-function 'eglot-current-server) #'ignore))
+                (should (equal (eglot-uri-to-path "file:///a/b.java")
+                               "/a/b.java"))
+                (should (equal (eglot-path-to-uri "/a/b.java")
+                               "file:///a/b.java")))
+              ;; The file belongs to the server's project.
+              (should (equal (let ((default-directory dir)) (project-current))
+                             '(transient . "/proj/")))
+              (let ((buffer (find-file-noselect file)))
+                (unwind-protect
+                    (with-current-buffer buffer
+                      (should (equal (buffer-string)
+                                     "public final class String {}\n"))
+                      (should buffer-read-only)
+                      (should-not (buffer-modified-p))
+                      (should (equal requests
+                                     `((:workspace/textDocumentContent
+                                        :uri ,uri))))
+                      (revert-buffer)
+                      (should (= 2 (length requests))))
+                  (kill-buffer buffer))))))
+      (eglot-trx-jdtls--class-files-teardown)
+      (eglot-trx-jdtls--delete-class-file-root))
+    (should-not (advice-member-p #'eglot-trx-jdtls--uri-to-path
+                                 'eglot-uri-to-path))))
+
+(ert-deftest eglot-trx-test-jdtls-choose-many ()
+  (let ((items '((:name "a" :sel t) (:name "b" :sel :json-false)
+                 (:name "a" :sel t)))
+        args)
+    (cl-letf (((symbol-function 'completing-read-multiple)
+               (lambda (prompt coll &rest rest)
+                 (setq args (list prompt coll (nth 4 rest)))
+                 '("b"))))
+      (should (equal (eglot-trx-jdtls--choose-many
+                      "Pick" items (lambda (i) (plist-get i :name))
+                      (lambda (i) (eq t (plist-get i :sel))))
+                     '((:name "b" :sel :json-false))))
+      ;; Duplicate labels are told apart; picked items are the default.
+      (should (equal (nth 1 args) '("*" "a" "b" "a <2>")))
+      (should (equal (nth 2 args) "a;a <2>"))
+      (should (string-match-p "Pick" (car args))))
+    (cl-letf (((symbol-function 'completing-read-multiple)
+               (lambda (&rest _) '("*"))))
+      (should (equal (eglot-trx-jdtls--choose-many "Pick" items #'ignore)
+                     items)))))
+
+(ert-deftest eglot-trx-test-jdtls-to-string-prompt ()
+  (let ((params '(:textDocument (:uri "file:///C.java")
+                  :range (:start (:line 1 :character 0)
+                          :end (:line 1 :character 0))))
+        requests applied)
+    (cl-letf (((symbol-function 'eglot-trx-jdtls--request)
+               (lambda (_ method p)
+                 (push (cons method p) requests)
+                 (pcase method
+                   (:java/checkToStringStatus
+                    '(:type "C" :exists :json-false
+                      :fields [(:name "x" :type "int" :isField t :isSelected t)
+                               (:name "f" :type "int" :isField :json-false
+                                :isSelected :json-false)]))
+                   (:java/generateToString '(:changes (:file:///C.java []))))))
+              ((symbol-function 'eglot-trx-jdtls--apply-edit)
+               (lambda (_ edit) (setq applied edit)))
+              ((symbol-function 'completing-read-multiple)
+               (lambda (_ coll &rest rest)
+                 (should (equal coll '("*" "x: int" "f(): int")))
+                 (should (equal (nth 4 rest) "x: int"))
+                 '("x: int" "f(): int"))))
+      (eglot-trx-jdtls--to-string 'srv (list params))
+      (should (equal applied '(:changes (:file:///C.java []))))
+      (should (equal (cdr (assq :java/generateToString requests))
+                     `(:context ,params
+                       :fields [(:name "x" :type "int" :isField t :isSelected t)
+                                (:name "f" :type "int" :isField :json-false
+                                 :isSelected :json-false)]))))))
+
+(ert-deftest eglot-trx-test-jdtls-client-command-request ()
+  (let ((eglot-trx--client-commands nil))
+    (eglot-trx-add-client-command
+     "java.action.organizeImports.chooseImports"
+     #'eglot-trx-jdtls--choose-imports)
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_ coll &rest _)
+                 (should (equal coll '("java.awt.List" "java.util.List")))
+                 "java.util.List")))
+      (should (equal (eglot-handle-request
+                      'srv 'workspace/executeClientCommand
+                      :command "java.action.organizeImports.chooseImports"
+                      :arguments
+                      ["file:///A.java"
+                       [(:candidates [(:fullyQualifiedName "java.awt.List" :id "1")
+                                      (:fullyQualifiedName "java.util.List" :id "2")]
+                         :range (:start (:line 2 :character 4)
+                                 :end (:line 2 :character 8)))]
+                       :json-false])
+                     [(:fullyQualifiedName "java.util.List" :id "2")])))
+    ;; Unknown commands answer null.
+    (should-not (eglot-handle-request 'srv 'workspace/executeClientCommand
+                                      :command "_java.reloadBundles.command"
+                                      :arguments []))
+    ;; Quitting stops asking, keeping the choices made.
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (&rest _) (signal 'quit nil))))
+      (should (equal (eglot-trx-jdtls--choose-imports
+                      'srv '("u" [(:candidates [(:fullyQualifiedName "a.B")])]))
+                     [])))))
+
+(ert-deftest eglot-trx-test-jdtls-offset-to-point ()
+  (with-temp-buffer
+    ;; The emoji is two UTF-16 code units.
+    (insert "a😀bc")
+    (should (= (eglot-trx-jdtls--offset-to-point 0) 1))
+    (should (= (eglot-trx-jdtls--offset-to-point 3) 3))
+    (should (= (eglot-trx-jdtls--offset-to-point 4) 4))
+    (should (= (eglot-trx-jdtls--offset-to-point 99) (point-max)))))
+
+(ert-deftest eglot-trx-test-jdtls-status ()
+  (let ((eglot-trx-jdtls--status (make-hash-table :test #'eq))
+        (inhibit-message t))
+    (should (equal (eglot-trx-jdtls--status-string nil) ""))
+    (eglot-handle-notification 'srv 'language/status
+                               :type "Starting"
+                               :message "45% Starting Java Language Server")
+    (should (equal (substring-no-properties
+                    (eglot-trx-jdtls--status-string
+                     (gethash 'srv eglot-trx-jdtls--status)))
+                   "jdtls:45%"))
+    (should-not (eglot-trx-jdtls-ready-p 'srv))
+    (eglot-handle-notification 'srv 'language/status
+                               :type "ProjectStatus" :message "OK")
+    (eglot-handle-notification 'srv 'language/status
+                               :type "ServiceReady" :message "ServiceReady")
+    ;; Progress messages after starting are not shown.
+    (eglot-handle-notification 'srv 'language/status
+                               :type "Starting" :message "100% Refreshing")
+    (should (eglot-trx-jdtls-ready-p 'srv))
+    (should (equal (eglot-trx-jdtls--status-string
+                    (gethash 'srv eglot-trx-jdtls--status))
+                   ""))
+    (eglot-handle-notification 'srv 'language/status
+                               :type "ProjectStatus" :message "WARNING")
+    (should (equal (substring-no-properties
+                    (eglot-trx-jdtls--status-string
+                     (gethash 'srv eglot-trx-jdtls--status)))
+                   "jdtls:warning"))
+    (eglot-handle-notification 'srv 'language/status
+                               :type "Error" :message "It broke")
+    (let ((s (eglot-trx-jdtls--status-string
+              (gethash 'srv eglot-trx-jdtls--status))))
+      (should (equal (substring-no-properties s) "jdtls:error"))
+      (should (equal (get-text-property 0 'help-echo s) "It broke")))))
+
+(ert-deftest eglot-trx-test-jdtls-format-settings ()
+  (let ((source (generate-new-buffer " *java*")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'eglot--workspace-configuration-plist)
+                   (lambda (&rest _) '(:java.format.insertSpaces :json-false)))
+                  ((symbol-function 'eglot-trx-enabled-for-server-p)
+                   (lambda (name _) (eq name 'jdtls/format-settings)))
+                  ((symbol-function 'find-buffer-visiting)
+                   (lambda (f) (and (equal f "/p/A.java") source)))
+                  ((symbol-function 'eglot-trx-jdtls--indent-offset)
+                   (lambda () 3)))
+          (with-current-buffer source (setq-local indent-tabs-mode nil))
+          (should (equal (eglot-handle-request
+                          'srv 'workspace/configuration
+                          :items [(:scopeUri "file:///p/A.java"
+                                   :section "java.format.tabSize")
+                                  (:scopeUri "file:///p/A.java"
+                                   :section "java.format.insertSpaces")
+                                  (:scopeUri "file:///p/B.java"
+                                   :section "java.format.tabSize")
+                                  (:section "java.home")])
+                         ;; The user's insertSpaces wins.
+                         [3 :json-false nil nil]))
+          ;; Not enabled: Eglot's answer.
+          (cl-letf (((symbol-function 'eglot-trx-enabled-for-server-p)
+                     #'ignore))
+            (should (equal (eglot-handle-request
+                            'srv 'workspace/configuration
+                            :items [(:scopeUri "file:///p/A.java"
+                                     :section "java.format.tabSize")])
+                           [nil]))))
+      (kill-buffer source))))
+
+(ert-deftest eglot-trx-test-jdtls-semtok-setup ()
+  (let ((eglot-semantic-token-types '("class"))
+        (eglot-semantic-token-modifiers '("static"))
+        (eglot-trx--semtok-names nil)
+        (ext (eglot-trx--extension 'jdtls/semantic-tokens)))
+    (funcall (eglot-trx-extension-setup ext))
+    (should (member "record" eglot-semantic-token-types))
+    (should (member "annotationMember" eglot-semantic-token-types))
+    (should (member "private" eglot-semantic-token-modifiers))
+    (should (eq (get 'eglot-semantic-recordComponent 'face-alias)
+                'eglot-trx-jdtls-record-component))
+    (funcall (eglot-trx-extension-teardown ext))
+    (should (equal eglot-semantic-token-types '("class")))
+    (should (equal eglot-semantic-token-modifiers '("static")))))
+
+(ert-deftest eglot-trx-test-jdtls-contact ()
+  (let* ((dir (make-temp-file "eglot-trx-jdtls" t))
+         (home (file-name-as-directory dir))
+         (process-environment (cons (concat "HOME=" home) process-environment))
+         (warning-minimum-log-level :emergency)
+         (warnings nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'display-warning)
+                   (lambda (_ msg &rest _) (push msg warnings))))
+          (dolist (f '(".m2/repository/org/projectlombok/lombok/1.18.36/lombok-1.18.36.jar"
+                       ".m2/repository/org/projectlombok/lombok/1.18.4/lombok-1.18.4.jar"
+                       ".m2/repository/org/projectlombok/lombok/1.18.40/lombok-1.18.40-sources.jar"
+                       "debug/plugin-0.53.jar"))
+            (let ((file (expand-file-name f home)))
+              (make-directory (file-name-directory file) t)
+              (write-region "" nil file)))
+          (should (equal (eglot-trx-jdtls--find-lombok)
+                         (expand-file-name ".m2/repository/org/projectlombok/lombok/1.18.36/lombok-1.18.36.jar"
+                                           home)))
+          (let ((eglot-trx-jdtls-program "jdtls")
+                (eglot-trx-jdtls-lombok 'auto)
+                (eglot-trx-jdtls-jvm-args '("-XX:+UseZGC"))
+                (eglot-trx-jdtls-bundles (list (expand-file-name "debug/plugin-*.jar" home)
+                                               "/no/such/bundle.jar"))
+                (eglot-trx-jdtls-initialization-options
+                 '(:settings (:java (:home "/jdk")))))
+            (should (equal (eglot-trx-jdtls-contact)
+                           `("jdtls"
+                             ,(concat "--jvm-arg=-javaagent:"
+                                      (eglot-trx-jdtls--find-lombok))
+                             "--jvm-arg=-XX:+UseZGC"
+                             :initializationOptions
+                             (:settings (:java (:home "/jdk"))
+                              :bundles [,(expand-file-name "debug/plugin-0.53.jar"
+                                                           home)]))))
+            (should (equal warnings '("jdtls bundle /no/such/bundle.jar not found"))))
+          (let ((eglot-trx-jdtls-lombok nil)
+                (eglot-trx-jdtls-jvm-args nil)
+                (eglot-trx-jdtls-bundles nil)
+                (eglot-trx-jdtls-initialization-options nil))
+            (should (equal (eglot-trx-jdtls-contact) '("jdtls")))))
+      (delete-directory dir t))))
 
 (provide 'eglot-trx-test)
 ;;; eglot-trx-test.el ends here

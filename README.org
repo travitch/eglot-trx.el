@@ -141,9 +141,9 @@ is moved to a window. In a view:
 
 *Sources per mode.* ~eglot-trx-docview-sources-alist~ maps major modes to
 sources. By default Rust buffers show ~lsp-hover~, ~docs-rs~ and ~devdocs~,
-Python buffers ~lsp-hover~, ~devdocs~ and ~pypi~, and other buffers ~lsp-hover~
-and ~devdocs~. Sections are ordered by source: hover, Rust documentation,
-DevDocs, PyPI.
+Python buffers ~lsp-hover~, ~devdocs~ and ~pypi~, Java buffers ~lsp-hover~,
+~javadoc~ and ~devdocs~, and other buffers ~lsp-hover~ and ~devdocs~. Sections
+are ordered by source: hover, Rust documentation or Javadoc, DevDocs, PyPI.
 
 Notes:
 
@@ -156,7 +156,10 @@ Notes:
   (=os.path.join=), with import aliases resolved (=np.array= after =import
   numpy as np=), and the module of the definition; if the definition is under
   =site-packages=, the package's distribution and version are read from its
-  =dist-info= directory.
+  =dist-info= directory. With jdtls, the definition's =jdt://= URI gives the
+  class, its jar, Maven coordinates and the javadoc location jdtls computed;
+  the hover's signature gives the member and its parameter types, and names
+  such as =String.toUpperCase= for DevDocs (=openjdk~25=).
 - *devdocs*: the documents searched are those of ~devdocs-current-docs~ if it
   is set, else the installed ones matching ~eglot-trx-docview-devdocs-alist~
   for the mode (=python~3.14= for Python, newest version first). The view
@@ -168,6 +171,27 @@ Notes:
   documentation is used when it exists: rustup installs the standard library's
   (=rustup component add rust-docs=), and =cargo doc= your dependencies'.
   Otherwise the page is fetched from the web.
+- *javadoc*: shows the Javadoc of the class, or of the member (overloads are
+  told apart by their parameter types), from pages of any javadoc version
+  since JDK 8. The page is read from, in order:
+  - local JDK documentation, in the directories of
+    ~eglot-trx-docview-java-jdk-docs~ (an unpacked JDK documentation
+    archive's =api= directory, or a distribution's package, such as
+    =/usr/share/javadoc/java-21-openjdk/api=);
+  - the dependency's =-javadoc.jar=, next to its jar in =~/.m2=, in the
+    Gradle cache or in ~eglot-trx-docview-java-javadoc-directory~ (pages are
+    extracted with ~eglot-trx-docview-java-unzip-program~);
+  - for the project's classes, its built documentation (=mvn javadoc:javadoc=,
+    =gradle javadoc=; see ~eglot-trx-docview-java-project-docs~);
+  - the web: =docs.oracle.com= for the JDK, [[https://javadoc.io][javadoc.io]]
+    for Maven artifacts (~eglot-trx-docview-java-web-url~).
+  =M-x eglot-trx-docview-java-download-javadoc= downloads the =-javadoc.jar= of
+  the dependency at point, so its documentation is available offline; with
+  =C-u=, those of all the dependencies of the Maven project. It runs Maven
+  (=mvn dependency:get=, =mvn dependency:resolve -Dclassifier=javadoc=), which
+  uses the mirrors and credentials of your =settings.xml=; without Maven, the
+  jar is downloaded from ~eglot-trx-docview-java-repository-url~ (Maven
+  Central) into ~eglot-trx-docview-java-javadoc-directory~.
 - *pypi*: shows the package's summary, links and description (its README; set
   ~eglot-trx-docview-pypi-description~ to nil to leave it out). Nothing is
   shown for the standard library or project files.
@@ -182,7 +206,8 @@ Notes:
   being fetched share the fetch, which is aborted only if all of them are
   cancelled. Local files are read directly, never cached.
 - *Network*: set ~eglot-trx-docview-network~ to nil to never fetch anything;
-  ~docs-rs~ then only uses local documentation, and ~pypi~ shows nothing.
+  ~docs-rs~ and ~javadoc~ then only use local documentation, and ~pypi~ shows
+  nothing.
 - *Writing sources*: ~eglot-trx-docview-define-source~ defines a source by a
   request function, which gets the subject and a callback and returns a
   canceller, and a render function. ~eglot-trx-docview-subject-functions~ lets

@@ -712,6 +712,307 @@
                    (list :web web :local redirect))))
     (should-not (eglot-trx-docview-test--docs-rs nil))))
 
+;;;; Java
+
+(defconst eglot-trx-docview-test--jdt-maven
+  (concat "jdt://contents/commons-lang3-3.17.0.jar/org.apache.commons.lang3/StringUtils.java"
+          "?=demo-demo/%5C/home%5C/u%5C/.m2%5C/repository%5C/org%5C/apache%5C/commons"
+          "%5C/commons-lang3%5C/3.17.0%5C/commons-lang3-3.17.0.jar=/maven.pomderived=/true"
+          "=/=/javadoc_location=/jar:file:%5C/home%5C/u%5C/.m2%5C/repository%5C/org%5C/apache"
+          "%5C/commons%5C/commons-lang3%5C/3.17.0%5C/commons-lang3-3.17.0-javadoc.jar%5C!%5C/"
+          "=/=/maven.groupId=/org.apache.commons=/=/maven.artifactId=/commons-lang3"
+          "=/=/maven.version=/3.17.0=/=/maven.scope=/compile=/=/maven.pomderived=/true"
+          "=/%3Corg.apache.commons.lang3%28StringUtils.class")
+  "A jdt:// URI of jdtls for a class of a Maven dependency.")
+
+(defconst eglot-trx-docview-test--jdt-jdk
+  (concat "jdt://contents/java.base/java.lang/String.java?=demo-demo/%5C/opt%5C/jdk"
+          "%5C/lib%5C/jrt-fs.jar%60java.base=/javadoc_location=/https:%5C/%5C/docs.oracle.com"
+          "%5C/en%5C/java%5C/javase%5C/17%5C/docs%5C/api%5C/=/=/maven.pomderived=/true"
+          "=/%3Cjava.lang%28String.class")
+  "A jdt:// URI of jdtls for a JDK class.")
+
+(ert-deftest eglot-trx-docview-test-java-uri ()
+  "jdt:// URIs give the class, the jar, coordinates and javadoc location."
+  (let ((parsed (eglot-trx-docview-java-parse-uri eglot-trx-docview-test--jdt-maven)))
+    (should (equal (plist-get parsed :package) "org.apache.commons.lang3"))
+    (should (equal (plist-get parsed :class) "StringUtils"))
+    (should-not (plist-get parsed :module))
+    (should (equal (plist-get parsed :jar)
+                   "/home/u/.m2/repository/org/apache/commons/commons-lang3/3.17.0/commons-lang3-3.17.0.jar"))
+    (should (equal (plist-get parsed :javadoc-location)
+                   "jar:file:/home/u/.m2/repository/org/apache/commons/commons-lang3/3.17.0/commons-lang3-3.17.0-javadoc.jar!/"))
+    (should (equal (list (plist-get parsed :group) (plist-get parsed :artifact)
+                         (plist-get parsed :version))
+                   '("org.apache.commons" "commons-lang3" "3.17.0"))))
+  (let ((parsed (eglot-trx-docview-java-parse-uri eglot-trx-docview-test--jdt-jdk)))
+    (should (equal (plist-get parsed :module) "java.base"))
+    (should (equal (plist-get parsed :jar) "/opt/jdk/lib/jrt-fs.jar"))
+    (should-not (plist-get parsed :group))
+    (should (equal (eglot-trx-docview-java-web-url
+                    (append '(:class "String") parsed))
+                   "https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/lang/String.html")))
+  ;; Without Maven attributes, coordinates come from the jar's path.
+  (should (equal (eglot-trx-docview-java--coordinates-from-path
+                  "/h/.gradle/caches/modules-2/files-2.1/com.google.guava/guava/33.0.0-jre/abc123/guava-33.0.0-jre.jar")
+                 '("com.google.guava" "guava" "33.0.0-jre")))
+  (should (equal (eglot-trx-docview-java--coordinates-from-path
+                  "/h/.m2/repository/com/google/guava/guava/33.0.0-jre/guava-33.0.0-jre.jar")
+                 '("com.google.guava" "guava" "33.0.0-jre")))
+  (should-not (eglot-trx-docview-java--coordinates-from-path "/opt/lib/x.jar"))
+  (should-not (eglot-trx-docview-java-parse-uri "file:///tmp/A.java")))
+
+(ert-deftest eglot-trx-docview-test-java-signature ()
+  "jdtls hover signatures give the class, member and parameter types."
+  (should (equal (eglot-trx-docview-java-parse-signature
+                  "String java.lang.String.toUpperCase(Locale locale)" "java.lang")
+                 '(:kind method :class "String" :member "toUpperCase"
+                   :params ("Locale"))))
+  (should (equal (eglot-trx-docview-java-parse-signature
+                  "<K, V> Map<K, V> java.util.Map.of(K k1, V v1)" "java.util")
+                 '(:kind method :class "Map" :member "of" :params ("K" "V"))))
+  (should (equal (eglot-trx-docview-java-parse-signature
+                  "void p.Outer.Inner.run(Map<String, List<X>> m, int[] a, String... rest) throws IOException"
+                  "p")
+                 '(:kind method :class "Outer.Inner" :member "run"
+                   :params ("Map" "int[]" "String[]"))))
+  (should (equal (eglot-trx-docview-java-parse-signature
+                  "demo.Thing.Thing(int n)" "demo")
+                 '(:kind method :class "Thing" :member "<init>" :params ("int"))))
+  (should (equal (eglot-trx-docview-java-parse-signature
+                  "java.util.Map<K, V>.Entry<K, V>" "java.util")
+                 '(:kind type :class "Map.Entry")))
+  (should (equal (eglot-trx-docview-java-parse-signature "java.util.List<String>" "java.util")
+                 '(:kind type :class "List")))
+  (should (equal (eglot-trx-docview-java-parse-signature "Thing" "")
+                 '(:kind type :class "Thing")))
+  (should (equal (eglot-trx-docview-java-parse-signature "Locale ROOT" "java.util")
+                 '(:kind field :member "ROOT")))
+  ;; Not from this package: nothing.
+  (should-not (eglot-trx-docview-java-parse-signature "String a.B.c()" "x.y"))
+  (should (equal (eglot-trx-docview-java--simple-type "java.util.Map.Entry<K, V>")
+                 "Entry"))
+  (should (equal (eglot-trx-docview-java--simple-type "char:A") "char[]")))
+
+(ert-deftest eglot-trx-docview-test-java-describe ()
+  "The subject gets :javadoc and names from the definition and hover."
+  (let* ((hover '(:contents [(:language "java"
+                              :value "String org.apache.commons.lang3.StringUtils.capitalize(String str)")
+                             "Capitalizes a String."]))
+         (javadoc (eglot-trx-docview-java-describe
+                   (list (list :uri eglot-trx-docview-test--jdt-maven)) hover)))
+    (should (equal (plist-get javadoc :class) "StringUtils"))
+    (should (equal (plist-get javadoc :member) "capitalize"))
+    (should (equal (plist-get javadoc :params) '("String")))
+    (should (equal (plist-get javadoc :group) "org.apache.commons"))
+    (should (equal (eglot-trx-docview-java-names javadoc)
+                   '("StringUtils.capitalize" "StringUtils")))
+    (should (equal (eglot-trx-docview-java-web-url javadoc)
+                   "https://javadoc.io/static/org.apache.commons/commons-lang3/3.17.0/org/apache/commons/lang3/StringUtils.html")))
+  ;; A field: the class is the definition's.
+  (let ((javadoc (eglot-trx-docview-java-describe
+                  (list (list :uri eglot-trx-docview-test--jdt-jdk))
+                  '(:contents [(:language "java" :value "Comparator<String> CASE_INSENSITIVE_ORDER")]))))
+    (should (equal (plist-get javadoc :class) "String"))
+    (should (equal (plist-get javadoc :member) "CASE_INSENSITIVE_ORDER"))
+    (should (eq (plist-get javadoc :kind) 'field)))
+  ;; A class of the project: the package is read from the file.
+  (let* ((dir (make-temp-file "eglot-trx-javadoc" t))
+         (file (expand-file-name "src/demo/Thing.java" dir)))
+    (unwind-protect
+        (progn
+          (make-directory (file-name-directory file) t)
+          (with-temp-file file
+            (insert "/* demo */\npackage demo;\n\npublic class Thing {}\n"))
+          (let ((javadoc (eglot-trx-docview-java-describe
+                          (list (list :uri (eglot-path-to-uri file)))
+                          '(:contents [(:language "java" :value "demo.Thing")]))))
+            (should (equal (plist-get javadoc :package) "demo"))
+            (should (equal (plist-get javadoc :class) "Thing"))
+            (should (equal (plist-get javadoc :file) file))
+            (should-not (plist-get javadoc :member))
+            (should-not (eglot-trx-docview-java-web-url javadoc))))
+      (delete-directory dir t)))
+  (should-not (eglot-trx-docview-java-describe
+               '((:uri "file:///tmp/a.py")) '(:contents "x"))))
+
+(defun eglot-trx-docview-test--javadoc-page (layout)
+  "Return the DOM of the Thing page in the javadoc fixture LAYOUT."
+  (eglot-trx-docview-parse-html
+   (with-temp-buffer
+     (insert-file-contents
+      (expand-file-name (format "javadoc/%s/demo/Thing.html" layout)
+                        eglot-trx-docview-test--fixtures))
+     (buffer-string))))
+
+(defun eglot-trx-docview-test--javadoc-text (layout &rest javadoc)
+  "Return the text documenting JAVADOC in the fixture LAYOUT, or nil."
+  (when-let* ((found (eglot-trx-docview-java-extract
+                      (eglot-trx-docview-test--javadoc-page layout)
+                      (append javadoc '(:package "demo" :class "Thing")))))
+    (let ((eglot-trx-docview-fill-width 70))
+      (substring-no-properties
+       (eglot-trx-docview-render-html (eglot-trx-docview-prune (cdr found)))))))
+
+(ert-deftest eglot-trx-docview-test-java-extract ()
+  "Members and classes are found in pages of each javadoc layout."
+  (dolist (layout '("modern" "legacy" "jdk8"))
+    (let ((text (eglot-trx-docview-test--javadoc-text layout)))
+      (should (string-search "Class Thing" text))
+      (should (string-search "A thing that does things." text))
+      (should-not (string-search "Overview" text))
+      (should-not (string-search "Frobs" text)))
+    (let ((text (eglot-trx-docview-test--javadoc-text
+                 layout :kind 'method :member "frob" :params '("String"))))
+      (should (string-search "Frobs a string." text))
+      (should-not (string-search "A thing" text))
+      (should-not (string-search "Frobs a list" text)))
+    (should-not (eglot-trx-docview-test--javadoc-text
+                 layout :kind 'method :member "nothing" :params nil)))
+  ;; Overloads: by parameter types, then by their number.
+  (should (string-search "Frobs a list, n times."
+                         (eglot-trx-docview-test--javadoc-text
+                          "modern" :kind 'method :member "frob"
+                          :params '("List" "int"))))
+  (should (string-search "Frobs a list, n times."
+                         (eglot-trx-docview-test--javadoc-text
+                          "legacy" :kind 'method :member "frob"
+                          :params '("T" "int"))))
+  (should (string-search "Frobs anything."
+                         (eglot-trx-docview-test--javadoc-text
+                          "modern" :kind 'method :member "frob"
+                          :params '("Object[]"))))
+  (should (string-search "Frobs characters."
+                         (eglot-trx-docview-test--javadoc-text
+                          "jdk8" :kind 'method :member "frob"
+                          :params '("char[]"))))
+  ;; Constructors and fields.
+  (should (string-search "Makes a thing of size n."
+                         (eglot-trx-docview-test--javadoc-text
+                          "modern" :kind 'method :member "<init>"
+                          :params '("int"))))
+  (should (string-search "The limit of frobbing."
+                         (eglot-trx-docview-test--javadoc-text
+                          "modern" :kind 'field :member "LIMIT")))
+  ;; A local variable is not on the page.
+  (should-not (eglot-trx-docview-test--javadoc-text
+               "modern" :kind 'field :member "s")))
+
+(defun eglot-trx-docview-test--javadoc (javadoc)
+  "Return (STATUS . TEXT) of the `javadoc' section for JAVADOC."
+  (let (result)
+    (eglot-trx-docview-java--request (list :javadoc javadoc)
+                                     (lambda (status payload)
+                                       (setq result (cons status payload))))
+    (eglot-trx-docview-test--settle (lambda () result))
+    (cons (car result)
+          (and (cdr result)
+               (if (eq (car result) 'ok)
+                   (substring-no-properties
+                    (let ((eglot-trx-docview-fill-width 70))
+                      (eglot-trx-docview-java--render (cdr result))))
+                 (cdr result))))))
+
+(ert-deftest eglot-trx-docview-test-javadoc ()
+  "The `javadoc' source reads local pages and jars, then the web."
+  (let* ((dir (file-name-as-directory (make-temp-file "eglot-trx-javadoc" t)))
+         (modern (expand-file-name "javadoc/modern" eglot-trx-docview-test--fixtures))
+         (eglot-trx-docview-network nil)
+         (eglot-trx-docview--cache (eglot-trx-cache-memory-create))
+         (eglot-trx-docview-java-javadoc-directory (expand-file-name "jars" dir))
+         (frob '(:kind method :member "frob" :params ("String")
+                 :package "demo" :class "Thing")))
+    (unwind-protect
+        (progn
+          ;; JDK documentation.
+          (let ((eglot-trx-docview-java-jdk-docs (list (expand-file-name "jdk" dir))))
+            (copy-directory modern (expand-file-name "jdk/java.base" dir) nil t t)
+            (let ((result (eglot-trx-docview-test--javadoc
+                           (append frob '(:module "java.base")))))
+              (should (eq (car result) 'ok))
+              (should (string-prefix-p "local JDK documentation" (cdr result)))
+              (should (string-search "Frobs a string." (cdr result))))
+            ;; Not for a library's module.
+            (should (equal (eglot-trx-docview-test--javadoc
+                            (append frob '(:module "java.base" :group "g"
+                                           :artifact "a" :version "1")))
+                           '(ok))))
+          ;; The project's documentation, for its classes.
+          (let ((project (expand-file-name "project/" dir)))
+            (make-directory (expand-file-name "src/demo" project) t)
+            (with-temp-file (expand-file-name "pom.xml" project))
+            (copy-directory modern (expand-file-name "target/reports/apidocs" project)
+                            nil t t)
+            (let ((result (eglot-trx-docview-test--javadoc
+                           (append frob (list :file (expand-file-name
+                                                     "src/demo/Thing.java" project))))))
+              (should (string-prefix-p "project documentation" (cdr result)))
+              (should (string-search "Frobs a string." (cdr result)))))
+          ;; A -javadoc.jar, in the download directory.
+          (when (executable-find "zip")
+            (let ((jar (expand-file-name "jars/g.x/a-1-javadoc.jar" dir)))
+              (make-directory (file-name-directory jar) t)
+              (let ((default-directory (file-name-as-directory modern)))
+                (should (eql 0 (call-process "zip" nil nil nil "-q" "-r" jar "demo"))))
+              (let ((result (eglot-trx-docview-test--javadoc
+                             (append frob '(:group "g.x" :artifact "a" :version "1")))))
+                (should (string-prefix-p "a-1-javadoc.jar" (cdr result)))
+                (should (string-search "Frobs a string." (cdr result))))
+              ;; A class the jar does not have, and no network: nothing.
+              (should (equal (eglot-trx-docview-test--javadoc
+                              '(:package "demo" :class "Other"
+                                :group "g.x" :artifact "a" :version "1"))
+                             '(ok)))))
+          ;; The web, from the cache.
+          (let ((url "https://javadoc.io/static/g.y/b/2/demo/Thing.html"))
+            (should (equal (eglot-trx-docview-test--javadoc
+                            (append frob '(:group "g.y" :artifact "b" :version "2")))
+                           '(ok)))
+            (eglot-trx-cache-put eglot-trx-docview--cache url
+                                 (cons 'ok (with-temp-buffer
+                                             (insert-file-contents
+                                              (expand-file-name "demo/Thing.html" modern))
+                                             (buffer-string)))
+                                 60)
+            (let ((result (eglot-trx-docview-test--javadoc
+                           (append frob '(:group "g.y" :artifact "b" :version "2")))))
+              (should (string-prefix-p "javadoc.io" (cdr result)))
+              (should (string-search "Frobs a string." (cdr result)))))
+          (should (equal (eglot-trx-docview-test--javadoc nil) '(ok))))
+      (delete-directory dir t))))
+
+(ert-deftest eglot-trx-docview-test-javadoc-download ()
+  "Downloading -javadoc.jar files uses Maven if it can."
+  (let (commands downloads)
+    (cl-letf (((symbol-function 'eglot-trx-docview-java--at-point)
+               (lambda () '(:group "g.x" :artifact "a" :version "1")))
+              ((symbol-function 'compilation-start)
+               (lambda (command &rest _) (push command commands)))
+              ((symbol-function 'eglot-trx-docview-java--download)
+               (lambda (url file) (push (cons url file) downloads))))
+      (let ((eglot-trx-docview-java-maven-program "sh"))
+        (eglot-trx-docview-java-download-javadoc)
+        (should (string-match-p
+                 "sh dependency:get -Dtransitive=false -Dartifact=g\\.x:a:1:jar:javadoc\\'"
+                 (pop commands)))
+        (let* ((dir (make-temp-file "eglot-trx-javadoc" t))
+               (default-directory (file-name-as-directory dir)))
+          (unwind-protect
+              (progn
+                (with-temp-file (expand-file-name "pom.xml" dir))
+                (eglot-trx-docview-java-download-javadoc t)
+                (should (string-match-p "sh dependency:resolve -Dclassifier=javadoc\\'"
+                                        (pop commands))))
+            (delete-directory dir t))))
+      (let ((eglot-trx-docview-java-maven-program "eglot-trx-no-such-program")
+            (eglot-trx-docview-java-javadoc-directory "/tmp/jars/"))
+        (eglot-trx-docview-java-download-javadoc)
+        (should (equal downloads
+                       '(("https://repo1.maven.org/maven2/g/x/a/1/a-1-javadoc.jar"
+                          . "/tmp/jars/g.x/a-1-javadoc.jar"))))
+        (should-error (eglot-trx-docview-java-download-javadoc t)
+                      :type 'user-error)))))
+
 ;;;; Python
 
 (ert-deftest eglot-trx-docview-test-python-names ()

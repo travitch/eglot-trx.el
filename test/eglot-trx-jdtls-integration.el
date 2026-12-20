@@ -16,6 +16,7 @@
 (require 'eglot)
 (require 'eglot-trx)
 (require 'eglot-trx-jdtls)
+(require 'eglot-trx-docview)
 
 (defconst eglot-trx-jdtls-itest--fixtures
   (expand-file-name "fixtures"
@@ -304,6 +305,73 @@ delete it."
                  120)))
       (should (member done '("jdtls: build succeeded"
                              "jdtls: build finished with errors"))))))
+
+;;;; Documentation view
+
+(defun eglot-trx-jdtls-itest--javadoc-page (file class sections)
+  "Write a javadoc page of CLASS to FILE, documenting SECTIONS.
+SECTIONS are (ID . TEXT)."
+  (make-directory (file-name-directory file) t)
+  (with-temp-file file
+    (insert (format "<html><body><div class=\"header\"><h1 class=\"title\">Class %s</h1></div>
+<section class=\"class-description\"><div class=\"block\">About %s.</div></section>
+<ul class=\"member-list\">" class class))
+    (dolist (s sections)
+      (insert (format "<li><section class=\"detail\" id=\"%s\"><h3>m</h3><div class=\"block\">%s</div></section></li>\n"
+                      (car s) (cdr s))))
+    (insert "</ul></body></html>")))
+
+(defun eglot-trx-jdtls-itest--docview-text ()
+  "Return the text of the following documentation view, or \"\"."
+  (if-let* ((buffer (get-buffer "*eglot-trx-docs*")))
+      (with-current-buffer buffer
+        (buffer-substring-no-properties (point-min) (point-max)))
+    ""))
+
+(ert-deftest eglot-trx-jdtls-itest-javadoc ()
+  "The `javadoc' section shows JDK and project documentation, offline."
+  (eglot-trx-jdtls-itest--with-project dir
+    (let* ((jdk (expand-file-name "jdk-docs" dir))
+           (eglot-trx-docview-java-jdk-docs (list jdk))
+           (eglot-trx-docview-network nil)
+           (eglot-trx-docview-display 'side-window)
+           (eglot-trx-docview-sources-alist '((java-mode lsp-hover javadoc))))
+      (eglot-trx-jdtls-itest--javadoc-page
+       (expand-file-name "java.base/java/lang/String.html" jdk) "String"
+       '(("toUpperCase(java.util.Locale)" . "Upper, by locale.")
+         ("toUpperCase()" . "Upper, by default.")))
+      (eglot-trx-jdtls-itest--javadoc-page
+       (expand-file-name "target/reports/apidocs/demo/Shape.html" dir) "Shape"
+       '(("area()" . "The area of the shape.")))
+      (unwind-protect
+          (progn
+            ;; A JDK method, from the local JDK documentation.
+            (eglot-trx-jdtls-itest--goto "toUpperCase")
+            (eglot-trx-docview-display)
+            (should (eglot-trx-jdtls-itest--wait
+                     (lambda () (string-search "Upper, by default."
+                                               (eglot-trx-jdtls-itest--docview-text)))
+                     30))
+            (let ((text (eglot-trx-jdtls-itest--docview-text))
+                  (subject (eglot-trx-docview--view-subject
+                            eglot-trx-docview--following)))
+              (should (string-search "\nJavadoc\nlocal JDK documentation" text))
+              (should-not (string-search "by locale" text))
+              (should (equal (plist-get (plist-get subject :javadoc) :module)
+                             "java.base"))
+              (should (member "String.toUpperCase" (plist-get subject :names))))
+            ;; A method of the project, from its built documentation.
+            (eglot-trx-jdtls-itest--visit dir "Main.java")
+            (eglot-trx-jdtls-itest--goto "area()")
+            (eglot-trx-docview-display)
+            (should (eglot-trx-jdtls-itest--wait
+                     (lambda () (string-search "The area of the shape."
+                                               (eglot-trx-jdtls-itest--docview-text)))
+                     30))
+            (should (string-search "\nJavadoc\nproject documentation"
+                                   (eglot-trx-jdtls-itest--docview-text))))
+        (when-let* ((buffer (get-buffer "*eglot-trx-docs*")))
+          (kill-buffer buffer))))))
 
 (provide 'eglot-trx-jdtls-integration)
 ;;; eglot-trx-jdtls-integration.el ends here

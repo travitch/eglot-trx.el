@@ -34,7 +34,7 @@
 ;; - A *source* (`eglot-trx-docview-define-source') turns a subject
 ;;   into one section, asynchronously.  The generic sources are
 ;;   `lsp-hover' (here) and `devdocs' (eglot-trx-docview-devdocs);
-;;   `docs-rs' and `pypi' are per-language backends.
+;;   `docs-rs', `pypi' and `javadoc' are per-language backends.
 ;;   `eglot-trx-docview-sources-alist' chooses the sources per mode.
 ;; - A *view* shows the sections for one location.  The *following*
 ;;   view tracks the symbol at point in the most recently used buffer
@@ -93,6 +93,7 @@
 (defcustom eglot-trx-docview-sources-alist
   '(((rust-mode rust-ts-mode) lsp-hover docs-rs devdocs)
     ((python-mode python-ts-mode) lsp-hover devdocs pypi)
+    ((java-mode java-ts-mode) lsp-hover javadoc devdocs)
     (t lsp-hover devdocs))
   "Which sources the documentation view shows, per major mode.
 Each element is (MODES SOURCE...).  MODES is a major mode, a list of
@@ -1469,7 +1470,7 @@ this request, or nil."
       (when-let* ((class (or (dom-attr dom 'class)
                              (dom-attr (car (dom-by-tag dom 'code)) 'class))))
         (and (string-match
-              "\\(?:\\`\\|[ -]\\)\\(rust\\|python\\|py\\)\\(?:\\'\\| \\)"
+              "\\(?:\\`\\|[ -]\\)\\(rust\\|python\\|py\\|java\\)\\(?:\\'\\| \\)"
               class)
              (match-string 1 class)))))
 
@@ -1629,5 +1630,6 @@ Return DOM."
 (require 'eglot-trx-docview-devdocs)
 (require 'eglot-trx-docview-rust)
 (require 'eglot-trx-docview-python)
+(require 'eglot-trx-docview-java)
 
 ;;; eglot-trx-docview.el ends here

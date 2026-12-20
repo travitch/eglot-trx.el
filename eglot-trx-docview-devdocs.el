@@ -49,6 +49,7 @@
     ((c++-mode c++-ts-mode) "\\`cpp\\'")
     ((js-mode js-ts-mode typescript-ts-mode) "\\`javascript\\'" "\\`dom\\'")
     ((go-mode go-ts-mode) "\\`go\\'")
+    ((java-mode java-ts-mode) "\\`openjdk~")
     ((emacs-lisp-mode) "\\`elisp\\'"))
   "Which installed DevDocs documents to search, per major mode.
 Each element is (MODES REGEXP...): the documents whose slug (such as

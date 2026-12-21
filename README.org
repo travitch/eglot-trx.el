@@ -1,5 +1,10 @@
 #+TITLE: eglot-trx
 
+#+begin_quote
+[!NOTE]
+This package includes substantial LLM-generated code.
+#+end_quote
+
 Unobtrusive extensions for [[https://github.com/joaotavora/eglot][Eglot]]. They add support for LSP features that
 Eglot doesn't use on its own, plus extras for specific language servers.
 

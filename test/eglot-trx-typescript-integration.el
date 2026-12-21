@@ -19,6 +19,7 @@
 (require 'eglot-trx)
 (require 'eglot-trx-code-lens)
 (require 'eglot-trx-typescript)
+(require 'eglot-trx-docview)
 
 (defconst eglot-trx-ts-itest--fixtures
   (expand-file-name "fixtures"
@@ -309,6 +310,83 @@ import { Square, total } from \"./shapes.js\";\n")))))
                10))
       ;; Point is between the tags.
       (should (looking-at-p "</span>")))))
+
+;;;; Documentation view
+
+(defun eglot-trx-ts-itest--subject (string)
+  "Return the documentation view's subject at the first STRING."
+  (eglot-trx-ts-itest--goto string)
+  (let ((result 'pending))
+    (eglot-trx-docview--resolve-subject (lambda (s) (setq result s)))
+    (should (eglot-trx-ts-itest--wait (lambda () (not (eq result 'pending)))
+                                      30))
+    result))
+
+(defun eglot-trx-ts-itest--npm (subject)
+  "Return the `npm' section for SUBJECT, offline, as plain text."
+  (let ((eglot-trx-docview-network nil)
+        (result nil))
+    (eglot-trx-docview-javascript--npm-request
+     subject (lambda (status payload) (setq result (cons status payload))))
+    (should (eq (car result) 'ok))
+    (and (cdr result)
+         (substring-no-properties
+          (eglot-trx-docview-javascript--npm-render (cdr result))))))
+
+(ert-deftest eglot-trx-ts-itest-docview-subject ()
+  "Subjects of JavaScript names: packages, Node.js modules, built-ins."
+  (eglot-trx-ts-itest--with-project dir
+    (with-current-buffer (eglot-trx-ts-itest--visit dir "src/docs.ts")
+      (let ((s (eglot-trx-ts-itest--subject "greet(\"b\")")))
+        (should (equal (plist-get s :npm-package) "greet"))
+        (should (equal (plist-get s :npm-package-version) "1.0.0"))
+        (should (equal (plist-get s :npm-package-directory)
+                       (expand-file-name "node_modules/greet" dir)))
+        (should (equal (car (plist-get s :names)) "greet.greet"))
+        (should (string-prefix-p
+                 "greet 1.0.0 — Greets people
+npm · Homepage · Repository  (MIT, installed)
+
+"
+                 (eglot-trx-ts-itest--npm s)))
+        (should (string-search "Greets people by" (eglot-trx-ts-itest--npm s))))
+      ;; A scoped package, imported under another name.
+      (let ((s (eglot-trx-ts-itest--subject "loud(\"a\")")))
+        (should (equal (plist-get s :npm-package) "@scope/util"))
+        (should (equal (plist-get s :npm-package-version) "2.3.4"))
+        (should (equal (plist-get s :names) '("@scope/util.shout" "loud")))
+        (should (string-prefix-p "@scope/util 2.3.4 — Scoped utilities"
+                                 (eglot-trx-ts-itest--npm s))))
+      ;; Declared by @types/legacy: the server's source definition finds
+      ;; the package.
+      (let ((s (eglot-trx-ts-itest--subject "old()")))
+        (should (equal (plist-get s :npm-types-package) "@types/legacy"))
+        (should (equal (plist-get s :npm-package) "legacy"))
+        (should (equal (plist-get s :npm-package-version) "0.3.0"))
+        (should (string-prefix-p
+                 "legacy 0.3.0 — An old package without declarations"
+                 (eglot-trx-ts-itest--npm s))))
+      ;; Node.js, declared by @types/node.
+      (let ((s (eglot-trx-ts-itest--subject "readFileSync(")))
+        (should (equal (plist-get s :node-module) "fs"))
+        (should (equal (plist-get s :node-path) "readFileSync"))
+        (should (equal (plist-get s :node-version) "22"))
+        (should-not (plist-get s :npm-package))
+        (should (equal (car (plist-get s :names)) "fs.readFileSync")))
+      ;; Built-ins, from TypeScript's lib files.
+      (let ((s (eglot-trx-ts-itest--subject "map((w)")))
+        (should (equal (plist-get (plist-get s :js-builtin) :qualified)
+                       "Array.prototype.map"))
+        (should (equal (eglot-trx-docview-javascript-mdn-url
+                        (plist-get s :js-builtin))
+                       (concat "https://developer.mozilla.org/en-US/docs/Web/"
+                               "JavaScript/Reference/Global_Objects/Array/map/"
+                               "index.json")))
+        (should-not (plist-get s :npm-package)))
+      (let ((s (eglot-trx-ts-itest--subject "querySelector(")))
+        (should (equal (plist-get (plist-get s :js-builtin) :qualified)
+                       "Document.querySelector"))
+        (should (eq (plist-get (plist-get s :js-builtin) :kind) 'dom))))))
 
 (provide 'eglot-trx-typescript-integration)
 ;;; eglot-trx-typescript-integration.el ends here

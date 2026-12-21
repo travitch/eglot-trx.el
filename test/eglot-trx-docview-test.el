@@ -12,6 +12,7 @@
 (require 'eglot-trx)
 (require 'eglot-trx-docview)
 (require 'python)
+(require 'cc-mode)
 
 (defvar devdocs-data-dir)
 (defvar devdocs-current-docs)
@@ -627,6 +628,39 @@
       ;; Two entries end with "new": not unique.
       (should-not (eglot-trx-docview-test--devdocs #'prog-mode '("new"))))))
 
+;;;; C and C++
+
+(ert-deftest eglot-trx-docview-test-c-names ()
+  "clangd's symbol details give qualified names, which find C++ entries."
+  (let ((subject (eglot-trx-docview-c--add
+                  (list :names '("push_back"))
+                  '((:name "push_back" :containerName "std::vector::"
+                     :usr "c:@N@std@S@vector>#T#T@F@push_back#&1t0.0#")))))
+    (should (equal (plist-get subject :names)
+                   '("std::vector::push_back" "push_back")))
+    (should (equal (length (plist-get subject :clangd-symbols)) 1))
+    (eglot-trx-docview-test--with-devdocs
+      (let ((text (eglot-trx-docview-test--devdocs
+                   #'c++-mode (plist-get subject :names))))
+        (should (string-search "Appends the given element value to the end \
+of the vector" text)))
+      ;; Unqualified, push_back is ambiguous.
+      (should-not (eglot-trx-docview-test--devdocs #'c++-mode
+                                                   '("push_back")))))
+  ;; C functions have no container.
+  (should (equal (plist-get (eglot-trx-docview-c--add
+                             (list :names '("printf"))
+                             '((:name "printf" :containerName nil)))
+                            :names)
+                 '("printf")))
+  ;; A typedef and the type it names.
+  (should (equal (plist-get (eglot-trx-docview-c--add
+                             (list :names '("string"))
+                             '((:name "basic_string" :containerName "std::")
+                               (:name "string" :containerName "std::")))
+                            :names)
+                 '("std::basic_string" "std::string" "string"))))
+
 ;;;; Rust
 
 (ert-deftest eglot-trx-docview-test-rust-url ()
@@ -1137,6 +1171,707 @@
     (eglot-trx-docview-python--pypi-request
      '(:names ("x")) (lambda (status payload) (setq result (cons status payload))))
     (should (equal result '(ok)))))
+
+;;;; JavaScript and TypeScript
+
+(ert-deftest eglot-trx-docview-test-js-bindings ()
+  "Imports and requires bind names to modules."
+  (with-temp-buffer
+    (insert "import * as fs from \"node:fs\";\n"
+            "import { join as j, dirname } from 'path';\n"
+            "import React, { useState as useS } from \"react\";\n"
+            "import {\n  type Foo,\n  bar as baz,\n} from \"@org/pkg/sub\";\n"
+            "import type { T } from \"./local.js\";\n"
+            "const os = require(\"os\");\n"
+            "const { readFile, stat: st } = require('fs/promises');\n"
+            "let inspect = require(\"util\").inspect;\n"
+            "import cp = require(\"child_process\");\n"
+            "import \"side-effect\";\n\n"
+            "fs.readFileSync(x);\nReact.useEffect();\nj(a);\nxs.map(f);\n")
+    (delay-mode-hooks (js-mode))
+    (let ((bindings (eglot-trx-docview-javascript-bindings)))
+      (cl-flet ((b (name) (cdr (assoc name bindings))))
+        (should (equal (b "fs") '("node:fs")))
+        (should (equal (b "j") '("path" . "join")))
+        (should (equal (b "dirname") '("path" . "dirname")))
+        (should (equal (b "React") '("react")))
+        (should (equal (b "useS") '("react" . "useState")))
+        (should (equal (b "Foo") '("@org/pkg/sub" . "Foo")))
+        (should (equal (b "baz") '("@org/pkg/sub" . "bar")))
+        (should (equal (b "T") '("./local.js" . "T")))
+        (should (equal (b "os") '("os")))
+        (should (equal (b "readFile") '("fs/promises" . "readFile")))
+        (should (equal (b "st") '("fs/promises" . "stat")))
+        (should (equal (b "inspect") '("util" . "inspect")))
+        (should (equal (b "cp") '("child_process"))))
+      (goto-char (point-min))
+      (search-forward "readFileSync(")
+      (backward-char 3)
+      (should (equal (eglot-trx-docview-javascript-dotted-at-point)
+                     "fs.readFileSync"))
+      (should (equal (eglot-trx-docview-javascript-resolve "fs.readFileSync"
+                                                           bindings)
+                     '("node:fs" . "readFileSync")))
+      (should (equal (eglot-trx-docview-javascript-resolve "j" bindings)
+                     '("path" . "join")))
+      (should (equal (eglot-trx-docview-javascript-resolve "React.useEffect"
+                                                           bindings)
+                     '("react" . "useEffect")))
+      (should-not (eglot-trx-docview-javascript-resolve "xs.map" bindings))
+      (search-forward "xs.ma")
+      (should (equal (eglot-trx-docview-javascript-dotted-at-point) "xs.map"))
+      (goto-char (point-max))
+      (should-not (eglot-trx-docview-javascript-dotted-at-point)))))
+
+(ert-deftest eglot-trx-docview-test-js-packages ()
+  "Module specifiers and node_modules paths name packages."
+  (should (equal (eglot-trx-docview-javascript-node-module "node:fs") "fs"))
+  (should (equal (eglot-trx-docview-javascript-node-module "fs/promises")
+                 "fs/promises"))
+  (should (equal (eglot-trx-docview-javascript-node-module "node:sqlite")
+                 "sqlite"))
+  (should-not (eglot-trx-docview-javascript-node-module "react"))
+  (should (equal (eglot-trx-docview-javascript-package-name "lodash/fp")
+                 "lodash"))
+  (should (equal (eglot-trx-docview-javascript-package-name "@org/pkg/sub")
+                 "@org/pkg"))
+  (should-not (eglot-trx-docview-javascript-package-name "./shapes.js"))
+  (should-not (eglot-trx-docview-javascript-package-name "node:path"))
+  (should-not (eglot-trx-docview-javascript-package-name "path"))
+  (should (equal (eglot-trx-docview-javascript-split-node-modules
+                  "/p/node_modules/@org/pkg/dist/index.d.ts")
+                 '("/p/node_modules/@org/pkg" "@org/pkg" . "dist/index.d.ts")))
+  (should (equal (eglot-trx-docview-javascript-split-node-modules
+                  (concat "/p/node_modules/.pnpm/react@19.0.0/node_modules/"
+                          "react/index.js"))
+                 '("/p/node_modules/.pnpm/react@19.0.0/node_modules/react"
+                   "react" . "index.js")))
+  (should-not (eglot-trx-docview-javascript-split-node-modules "/p/src/a.ts"))
+  (should (equal (eglot-trx-docview-javascript-types-target "@types/lodash")
+                 "lodash"))
+  (should (equal (eglot-trx-docview-javascript-types-target "@types/babel__core")
+                 "@babel/core"))
+  (should-not (eglot-trx-docview-javascript-types-target "@types/node"))
+  (should-not (eglot-trx-docview-javascript-types-target "lodash"))
+  (should (equal (eglot-trx-docview-javascript-node-name "fs/promises")
+                 "fsPromises"))
+  (should (equal (eglot-trx-docview-javascript-node-name "path/posix")
+                 "path.posix")))
+
+(defconst eglot-trx-docview-test--lib-es5
+  "/// <reference no-default-lib=\"true\"/>
+
+declare function parseInt(string: string, radix?: number): number;
+
+interface Math {
+    /** Returns the larger of a set of numbers. {braces} in comments */
+    max(...values: number[]): number;
+}
+declare var Math: Math;
+
+interface Array<T> {
+    map<U>(callbackfn: (value: T) => U, thisArg?: any): U[];
+}
+
+interface ArrayConstructor {
+    isArray(arg: any): arg is any[];
+}
+
+interface ReadonlyArray<T> {
+    at(index: number): T | undefined;
+}
+
+declare namespace Intl {
+    interface DateTimeFormat {
+        format(date?: Date | number): string;
+    }
+    var DateTimeFormat: DateTimeFormatConstructor;
+}
+
+interface PromiseConstructor {
+    resolve(): Promise<void>;
+}
+"
+  "A TypeScript lib file, in short.")
+
+(defconst eglot-trx-docview-test--lib-dom
+  "interface ParentNode extends Node {
+    querySelector<E extends Element = Element>(selectors: string): E | null;
+}
+
+interface Document extends Node, ParentNode {
+    readonly URL: string;
+}
+declare var Document: {
+    prototype: Document;
+    new(): Document;
+};
+
+declare var document: Document;
+declare function fetch(input: RequestInfo | URL): Promise<Response>;
+"
+  "TypeScript's DOM lib file, in short.")
+
+(defmacro eglot-trx-docview-test--with-lib (var &rest body)
+  "Run BODY with VAR bound to a directory of fake TypeScript lib files."
+  (declare (indent 1) (debug t))
+  `(let ((,var (file-name-as-directory (make-temp-file "eglot-trx-lib" t))))
+     (unwind-protect
+         (progn
+           (with-temp-file (expand-file-name "lib.es5.d.ts" ,var)
+             (insert eglot-trx-docview-test--lib-es5))
+           (with-temp-file (expand-file-name "lib.dom.d.ts" ,var)
+             (insert eglot-trx-docview-test--lib-dom))
+           ,@body)
+       (delete-directory ,var t))))
+
+(defun eglot-trx-docview-test--decl (file string)
+  "Return the declaration in FILE at the first occurrence of STRING."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (search-forward string)
+    (goto-char (match-beginning 0))
+    (eglot-trx-docview-javascript-declaration
+     file (1- (line-number-at-pos)) (current-column))))
+
+(ert-deftest eglot-trx-docview-test-js-builtins ()
+  "Declarations in TypeScript's lib files are named as built-ins."
+  (eglot-trx-docview-test--with-lib dir
+    (let ((es5 (expand-file-name "lib.es5.d.ts" dir))
+          (dom (expand-file-name "lib.dom.d.ts" dir)))
+      (should (eq (eglot-trx-docview-javascript-lib-kind
+                   (eglot-path-to-uri es5))
+                  'javascript))
+      (should (eq (eglot-trx-docview-javascript-lib-kind
+                   (eglot-path-to-uri dom))
+                  'dom))
+      (should (eq (eglot-trx-docview-javascript-lib-kind
+                   "bundled:///libs/lib.es2015.promise.d.ts")
+                  'javascript))
+      ;; Not a lib file: no lib.es5.d.ts beside it.
+      (should-not (eglot-trx-docview-javascript-lib-kind
+                   "file:///p/src/lib.thing.d.ts"))
+      (should-not (eglot-trx-docview-javascript-lib-kind
+                   (eglot-path-to-uri (expand-file-name "index.d.ts" dir))))
+      (cl-flet ((qualified (file string &optional receiver)
+                  (let ((kind (if (equal file dom) 'dom 'javascript)))
+                    (eglot-trx-docview-javascript-builtin
+                     kind (eglot-trx-docview-test--decl file string) receiver))))
+        (should (equal (eglot-trx-docview-test--decl es5 "map<U>")
+                       '(("Array") . "map")))
+        (should (equal (eglot-trx-docview-test--decl es5 "format(")
+                       '(("Intl" "DateTimeFormat") . "format")))
+        (let ((map (qualified es5 "map<U>")))
+          (should (equal (plist-get map :qualified) "Array.prototype.map"))
+          (should (equal (plist-get map :path) "Array/map"))
+          (should (equal (eglot-trx-docview-javascript-mdn-url map)
+                         (concat "https://developer.mozilla.org/en-US/docs/Web/"
+                                 "JavaScript/Reference/Global_Objects/"
+                                 "Array/map/index.json"))))
+        (should (equal (plist-get (qualified es5 "isArray(") :qualified)
+                       "Array.isArray"))
+        (should (equal (plist-get (qualified es5 "at(") :qualified)
+                       "Array.prototype.at"))
+        (should (equal (plist-get (qualified es5 "max(") :qualified) "Math.max"))
+        (should (equal (plist-get (qualified es5 "resolve(") :qualified)
+                       "Promise.resolve"))
+        (should (equal (plist-get (qualified es5 "parseInt") :path) "parseInt"))
+        (let ((format (qualified es5 "format(")))
+          (should (equal (plist-get format :qualified)
+                         "Intl.DateTimeFormat.prototype.format"))
+          (should (equal (plist-get format :path) "Intl/DateTimeFormat/format")))
+        (should (equal (plist-get (qualified es5 "DateTimeFormat:") :qualified)
+                       "Intl.DateTimeFormat"))
+        ;; A mixin: the receiver's type, or the usual interface.
+        (should (equal (plist-get (qualified dom "querySelector" "Document")
+                                  :qualified)
+                       "Document.querySelector"))
+        (should (equal (plist-get (qualified dom "querySelector") :path)
+                       "Element/querySelector"))
+        (should (equal (eglot-trx-docview-javascript--receiver-type
+                        dom "document")
+                       "Document"))
+        (should (equal (plist-get (qualified dom "URL") :qualified)
+                       "Document.URL"))
+        (should (equal (plist-get (qualified dom "fetch(") :path) "Window/fetch"))
+        (should (equal (eglot-trx-docview-javascript-mdn-url
+                        (qualified dom "fetch("))
+                       "https://developer.mozilla.org/en-US/docs/Web/API/Window/fetch/index.json"))))))
+
+(ert-deftest eglot-trx-docview-test-js-hover-declaration ()
+  "Hovers name the member when the lib file cannot be read."
+  (should (equal (eglot-trx-docview-javascript-hover-declaration
+                  "(method) Array<Map<string, number>>.map<U>(cb: (v: T) => U): U[]")
+                 '(("Array") . "map")))
+  (should (equal (eglot-trx-docview-javascript-hover-declaration
+                  "```typescript\n(method) PromiseConstructor.resolve(): Promise<void>\n```")
+                 '(("PromiseConstructor") . "resolve")))
+  (should-not (eglot-trx-docview-javascript-hover-declaration
+               "function readFileSync(path: string): Buffer")))
+
+(defmacro eglot-trx-docview-test--with-node-modules (var &rest body)
+  "Run BODY with VAR bound to a fake project with node_modules."
+  (declare (indent 1) (debug t))
+  `(let ((,var (file-name-as-directory
+                (file-truename (make-temp-file "eglot-trx-npm" t)))))
+     (unwind-protect
+         (cl-flet ((file (name contents)
+                     (let ((f (expand-file-name name ,var)))
+                       (make-directory (file-name-directory f) t)
+                       (with-temp-file f (insert contents)))))
+           (file "node_modules/@org/pkg/package.json"
+                 "{\"name\": \"@org/pkg\", \"version\": \"2.1.0\",
+                   \"description\": \"An organization's package\",
+                   \"repository\": {\"type\": \"git\",
+                     \"url\": \"git+https://github.com/org/mono.git\",
+                     \"directory\": \"packages/pkg\"},
+                   \"license\": \"MIT\"}")
+           (file "node_modules/@org/pkg/README.md" "# pkg\n\nDoes *things*.\n")
+           (file "node_modules/@org/pkg/dist/index.d.ts"
+                 "export declare function thing(): void;\n")
+           (file "node_modules/legacy/package.json"
+                 "{\"name\": \"legacy\", \"version\": \"0.3.0\"}")
+           (file "node_modules/legacy/index.js" "exports.old = () => 1;\n")
+           (file "node_modules/@types/legacy/package.json"
+                 "{\"name\": \"@types/legacy\", \"version\": \"0.3.9\"}")
+           (file "node_modules/@types/legacy/index.d.ts"
+                 "export declare function old(): number;\n")
+           (file "node_modules/@types/node/package.json"
+                 "{\"name\": \"@types/node\", \"version\": \"22.15.3\"}")
+           (file "node_modules/@types/node/fs.d.ts"
+                 "declare module \"fs\" {\n    export function readFileSync(path: string): string;\n}\n")
+           (file "node_modules/@types/node/process.d.ts"
+                 "declare module \"process\" {\n    global {\n        namespace NodeJS {\n            interface Process {\n                cwd(): string;\n            }\n        }\n    }\n}\n")
+           (file "src/main.ts" "")
+           ,@body)
+       (delete-directory ,var t))))
+
+(defun eglot-trx-docview-test--js-subject (dir text search file line col)
+  "Return the subject at SEARCH in TEXT, in DIR/src/main.ts.
+The definition is in FILE of DIR at LINE and COL."
+  (with-temp-buffer
+    (setq default-directory (expand-file-name "src/" dir))
+    (insert text)
+    (delay-mode-hooks (js-mode))
+    (goto-char (point-min))
+    (search-forward search)
+    (backward-char 1)
+    (let (result)
+      (eglot-trx-docview-javascript--subject
+       (list :symbol (thing-at-point 'symbol t)
+             :names (list (thing-at-point 'symbol t))
+             :definitions
+             (and file
+                  (list (list :uri (eglot-path-to-uri (expand-file-name file dir))
+                              :range `(:start (:line ,line :character ,col)
+                                       :end (:line ,line :character ,col))))))
+       (lambda (s) (setq result s)))
+      result)))
+
+(ert-deftest eglot-trx-docview-test-js-subject ()
+  "The subject gets packages, Node.js modules and qualified names."
+  (eglot-trx-docview-test--with-node-modules dir
+    ;; A scoped package, its version and directory.
+    (let ((s (eglot-trx-docview-test--js-subject
+              dir "import { thing as t } from \"@org/pkg\";\nt();\n" "t("
+              "node_modules/@org/pkg/dist/index.d.ts" 0 24)))
+      (should (equal (plist-get s :npm-package) "@org/pkg"))
+      (should (equal (plist-get s :npm-package-version) "2.1.0"))
+      (should (equal (plist-get s :npm-package-directory)
+                     (expand-file-name "node_modules/@org/pkg" dir)))
+      (should (equal (plist-get s :names) '("@org/pkg.thing" "t"))))
+    ;; @types/legacy describes legacy.
+    (let ((s (eglot-trx-docview-test--js-subject
+              dir "const legacy = require(\"legacy\");\nlegacy.old();\n" "old("
+              "node_modules/@types/legacy/index.d.ts" 0 24)))
+      (should (equal (plist-get s :npm-types-package) "@types/legacy"))
+      (should (equal (plist-get s :npm-package) "legacy"))
+      (should (equal (plist-get s :npm-package-version) "0.3.0"))
+      (should (equal (plist-get s :names) '("legacy.old" "old"))))
+    ;; Without definition, the import still names the package.
+    (let ((s (eglot-trx-docview-test--js-subject
+              dir "import legacy from \"legacy\";\nlegacy.old();\n" "old("
+              nil nil nil)))
+      (should (equal (plist-get s :npm-package) "legacy"))
+      (should (equal (plist-get s :npm-package-version) "0.3.0")))
+    ;; Node.js built-ins, through an alias or a global.
+    (let ((s (eglot-trx-docview-test--js-subject
+              dir "import * as nfs from \"node:fs\";\nnfs.readFileSync(p);\n"
+              "readFileSync(" "node_modules/@types/node/fs.d.ts" 1 20)))
+      (should (equal (plist-get s :node-module) "fs"))
+      (should (equal (plist-get s :node-path) "readFileSync"))
+      (should (equal (plist-get s :node-version) "22"))
+      (should-not (plist-get s :npm-package))
+      (should (equal (plist-get s :names)
+                     '("fs.readFileSync" "nfs.readFileSync" "readFileSync"))))
+    (let ((s (eglot-trx-docview-test--js-subject
+              dir "process.cwd();\n" "cwd("
+              "node_modules/@types/node/process.d.ts" 4 16)))
+      (should (equal (plist-get s :node-module) "process"))
+      (should (equal (plist-get s :node-path) "cwd"))
+      (should (equal (car (plist-get s :names)) "process.cwd")))
+    ;; A built-in module without @types/node.
+    (let ((s (eglot-trx-docview-test--js-subject
+              dir "import { join } from \"path\";\njoin(a);\n" "join("
+              nil nil nil)))
+      (should (equal (plist-get s :node-module) "path"))
+      (should (equal (plist-get s :node-path) "join"))
+      (should (equal (car (plist-get s :names)) "path.join"))))
+  ;; A built-in.
+  (eglot-trx-docview-test--with-lib dir
+    (let ((s (eglot-trx-docview-test--js-subject
+              dir "document.querySelector(\"a\");\n" "querySelector("
+              "lib.dom.d.ts" 1 4)))
+      (should (equal (plist-get (plist-get s :js-builtin) :qualified)
+                     "Document.querySelector"))
+      (should-not (plist-get s :npm-package))
+      (should (equal (plist-get s :names)
+                     '("Document.querySelector" "document.querySelector"
+                       "querySelector")))))
+  ;; Not a JavaScript buffer.
+  (with-temp-buffer
+    (let (result)
+      (eglot-trx-docview-javascript--subject '(:names ("x"))
+                                             (lambda (s) (setq result s)))
+      (should (equal result '(:names ("x")))))))
+
+(ert-deftest eglot-trx-docview-test-npm ()
+  "The `npm' source reads installed packages, or asks the registry."
+  (eglot-trx-docview-test--with-node-modules dir
+    (let ((pkg (expand-file-name "node_modules/@org/pkg" dir))
+          result)
+      (eglot-trx-docview-javascript--npm-request
+       (list :npm-package "@org/pkg" :npm-package-directory pkg)
+       (lambda (status payload) (setq result (cons status payload))))
+      (should (eq (car result) 'ok))
+      (let ((text (eglot-trx-docview-javascript--npm-render (cdr result))))
+        (should (string-prefix-p
+                 (concat "@org/pkg 2.1.0 — An organization's package\n"
+                         "npm · Repository  (MIT, installed)\n")
+                 (substring-no-properties text)))
+        (should (equal (get-text-property 0 'button-data
+                                          (substring text (string-search
+                                                           "Repository" text)))
+                       "https://github.com/org/mono/tree/HEAD/packages/pkg"))
+        (should (equal (get-text-property (string-search "npm" text)
+                                          'button-data text)
+                       "https://www.npmjs.com/package/@org/pkg/v/2.1.0"))
+        (should (string-search "Does" text))
+        (let ((eglot-trx-docview-npm-readme nil))
+          (should-not (string-search
+                       "Does" (eglot-trx-docview-javascript--npm-render
+                               (eglot-trx-docview-javascript--local-package
+                                pkg))))))))
+  ;; Not installed: the registry.
+  (let (url result)
+    (cl-letf (((symbol-function 'eglot-trx-docview-fetch)
+               (lambda (u done)
+                 (setq url u)
+                 (funcall done 'ok
+                          (json-encode
+                           '((name . "@babel/core") (version . "7.26.0")
+                             (description . "Babel compiler core.")
+                             (homepage . "https://babel.dev/docs/en/next/babel-core")
+                             (repository . "github:babel/babel"))))
+                 nil)))
+      (eglot-trx-docview-javascript--npm-request
+       '(:npm-package "@babel/core" :npm-package-version "7.26.0")
+       (lambda (status payload) (setq result (cons status payload))))
+      (should (equal url "https://registry.npmjs.org/@babel%2fcore/7.26.0"))
+      (should (string-prefix-p
+               (concat "@babel/core 7.26.0 — Babel compiler core.\n"
+                       "npm · Homepage · Repository  (from the registry)")
+               (substring-no-properties
+                (eglot-trx-docview-javascript--npm-render (cdr result)))))
+      (eglot-trx-docview-javascript--npm-request
+       '(:npm-package "left-pad")
+       #'ignore)
+      (should (equal url "https://registry.npmjs.org/left-pad/latest"))))
+  ;; No package: nothing.
+  (let (result)
+    (eglot-trx-docview-javascript--npm-request
+     '(:names ("x")) (lambda (status payload) (setq result (cons status payload))))
+    (should (equal result '(ok)))))
+
+(ert-deftest eglot-trx-docview-test-npm-repository ()
+  "Repository fields are turned into web pages."
+  (dolist (case '(("github:user/repo" . "https://github.com/user/repo")
+                  ("user/repo" . "https://github.com/user/repo")
+                  ("gitlab:user/repo" . "https://gitlab.com/user/repo")
+                  ("git+https://github.com/user/repo.git"
+                   . "https://github.com/user/repo")
+                  ("git://github.com/user/repo.git" . "https://github.com/user/repo")
+                  ("git+ssh://git@github.com/user/repo.git"
+                   . "https://github.com/user/repo")
+                  ("git@github.com:user/repo.git" . "https://github.com/user/repo")
+                  ("https://example.org/repo" . "https://example.org/repo")))
+    (should (equal (eglot-trx-docview-javascript-repository-url (car case))
+                   (cdr case))))
+  (should-not (eglot-trx-docview-javascript-repository-url nil))
+  (should (equal (eglot-trx-docview-javascript-repository-url
+                  '(:type "git" :url "https://github.com/facebook/react.git"
+                    :directory "packages/react"))
+                 "https://github.com/facebook/react/tree/HEAD/packages/react")))
+
+(defconst eglot-trx-docview-test--mdn-page
+  '((doc . ((title . "Array.prototype.map()")
+            (mdn_url . "/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/map")
+            (body . [((type . "prose")
+                      (value . ((id) (title) (isH3 . :json-false)
+                                (content . "<p>The <strong><code>map()</code></strong> method creates a new array.</p>"))))
+                     ((type . "prose")
+                      (value . ((id . "try_it") (title . "Try it") (isH3 . :json-false)
+                                (content . "<interactive-example></interactive-example>"))))
+                     ((type . "prose")
+                      (value . ((id . "syntax") (title . "Syntax") (isH3 . :json-false)
+                                (content . "<div class=\"code-example\"><div class=\"example-header\"><span class=\"language-name\">js</span></div><pre class=\"brush: js notranslate\"><code>map(callbackFn)</code></pre></div>"))))
+                     ((type . "prose")
+                      (value . ((id . "parameters") (title . "Parameters") (isH3 . t)
+                                (content . "<dl><dt><code>callbackFn</code></dt><dd>A function.</dd></dl>"))))
+                     ((type . "prose")
+                      (value . ((id . "examples") (title . "Examples") (isH3 . :json-false)
+                                (content . "<p>Squares.</p>"))))
+                     ((type . "browser_compatibility")
+                      (value . ((id . "browser_compatibility") (title . "Browser compatibility"))))
+                     ((type . "prose")
+                      (value . ((id . "see_also") (title . "See also") (isH3 . :json-false)
+                                (content . "<p>Elsewhere.</p>"))))]))))
+  "An MDN page's index.json, in short.")
+
+(ert-deftest eglot-trx-docview-test-mdn ()
+  "The `mdn' source fetches the page's JSON, or searches for it."
+  (let* ((builtin (eglot-trx-docview-javascript-builtin
+                   'javascript '(("Array") . "map")))
+         (fetched nil)
+         (pages `((,(eglot-trx-docview-javascript-mdn-url builtin)
+                   . ,(json-encode eglot-trx-docview-test--mdn-page))))
+         result)
+    (cl-letf (((symbol-function 'eglot-trx-docview-fetch)
+               (lambda (url done)
+                 (push url fetched)
+                 (if-let* ((page (cdr (assoc url pages))))
+                     (funcall done 'ok page)
+                   (funcall done 'error "HTTP 404"))
+                 nil)))
+      (with-temp-buffer
+        (delay-mode-hooks (js-mode))
+        (let ((eglot-trx-docview-sources-alist '((js-mode mdn))))
+          (eglot-trx-docview-javascript--mdn-request
+           (list :js-builtin builtin)
+           (lambda (status payload) (setq result (cons status payload))))
+          (eglot-trx-docview-test--settle (lambda () result))
+          (should (eq (car result) 'ok))
+          (let ((text (substring-no-properties
+                       (let ((eglot-trx-docview-fill-width 70))
+                         (eglot-trx-docview-javascript--mdn-render (cdr result))))))
+            (should (string-prefix-p "Array.prototype.map()  MDN\n\nThe map() method"
+                                     text))
+            (should (string-search "map(callbackFn)" text))
+            (should (string-search "Parameters" text))
+            (should (string-search "A function." text))
+            (dolist (absent '("Try it" "js\n" "Squares" "Elsewhere"))
+              (should-not (string-search absent text)))
+            (let ((eglot-trx-docview-mdn-examples t))
+              (should (string-search
+                       "Squares" (eglot-trx-docview-javascript--mdn-render
+                                  (cdr result))))))
+          ;; Not at the expected place: MDN's search finds it.
+          (let ((mixin (eglot-trx-docview-javascript-builtin
+                        'dom '(("HTMLOrSVGElement") . "focus"))))
+            (setf (alist-get (eglot-trx-docview-javascript--mdn-search-url mixin)
+                             pages nil nil #'equal)
+                  (json-encode
+                   '((documents
+                      . [((mdn_url . "/en-US/docs/Web/API/HTMLElement/focusin")
+                          (slug . "Web/API/HTMLElement/focusin"))
+                         ((mdn_url . "/en-US/docs/Web/JavaScript/focus")
+                          (slug . "Web/JavaScript/focus"))
+                         ((mdn_url . "/en-US/docs/Web/API/SVGElement/focus")
+                          (slug . "Web/API/SVGElement/focus"))]))))
+            (setf (alist-get "https://developer.mozilla.org/en-US/docs/Web/API/SVGElement/focus/index.json"
+                             pages nil nil #'equal)
+                  (json-encode '((doc . ((title . "SVGElement: focus() method")
+                                         (mdn_url . "/en-US/docs/Web/API/SVGElement/focus")
+                                         (body . []))))))
+            (setq result nil fetched nil)
+            (eglot-trx-docview-javascript--mdn-request
+             (list :js-builtin mixin)
+             (lambda (status payload) (setq result (cons status payload))))
+            (eglot-trx-docview-test--settle (lambda () result))
+            (should (equal (plist-get (cdr result) :title)
+                           "SVGElement: focus() method"))
+            (should (= (length fetched) 3))
+            ;; Nowhere: nothing.
+            (setq result nil)
+            (eglot-trx-docview-javascript--mdn-request
+             (list :js-builtin (eglot-trx-docview-javascript-builtin
+                                'javascript '(nil . "Partial")))
+             (lambda (status payload) (setq result (cons status payload))))
+            (eglot-trx-docview-test--settle (lambda () result))
+            (should (equal result '(ok)))))))))
+
+(ert-deftest eglot-trx-docview-test-mdn-devdocs ()
+  "The `mdn' and `nodejs' sections stay empty when DevDocs has the symbol."
+  (let ((devdocs-data-dir (make-temp-file "eglot-trx-devdocs" t))
+        (fetched nil))
+    (unwind-protect
+        (progn
+          (dolist (doc '(("javascript" "Array.prototype.map()")
+                         ("node" "fs.readFileSync()")))
+            (let ((d (expand-file-name (car doc) devdocs-data-dir)))
+              (make-directory d)
+              (with-temp-file (expand-file-name "metadata" d)
+                (prin1 `(1 (name . ,(car doc)) (slug . ,(car doc))) (current-buffer)))
+              (with-temp-file (expand-file-name "index" d)
+                (prin1 `((entries . [((name . ,(cadr doc)) (path . "p") (type . "t"))]))
+                       (current-buffer)))))
+          (cl-letf (((symbol-function 'eglot-trx-docview-fetch)
+                     (lambda (url done)
+                       (push url fetched)
+                       (funcall done 'error "HTTP 404")
+                       nil)))
+            (with-temp-buffer
+              (delay-mode-hooks (js-mode))
+              (dolist (case `((eglot-trx-docview-javascript--mdn-request
+                               :js-builtin ,(eglot-trx-docview-javascript-builtin
+                                             'javascript '(("Array") . "map")))
+                              (eglot-trx-docview-javascript--nodejs-request
+                               :node-module "fs" :node-path "readFileSync")))
+                (let (result)
+                  (funcall (car case) (cdr case)
+                           (lambda (status payload)
+                             (setq result (cons status payload))))
+                  (eglot-trx-docview-test--settle (lambda () result))
+                  (should (equal result '(ok)))
+                  (should-not fetched)
+                  ;; Without devdocs among the sources, or if not
+                  ;; preferred, the page is fetched.
+                  (dolist (binding '((eglot-trx-docview-sources-alist
+                                      ((js-mode lsp-hover mdn nodejs)))
+                                     (eglot-trx-docview-javascript-prefer-devdocs
+                                      nil)))
+                    (setq result nil fetched nil)
+                    (cl-progv (list (car binding)) (cdr binding)
+                      (funcall (car case) (cdr case)
+                               (lambda (status payload)
+                                 (setq result (cons status payload))))
+                      (eglot-trx-docview-test--settle (lambda () result)))
+                    (should fetched)
+                    (setq fetched nil)))))))
+      (delete-directory devdocs-data-dir t))))
+
+(defconst eglot-trx-docview-test--node-doc
+  '((type . "module")
+    (modules
+     . [((textRaw . "File system") (name . "fs")
+         (desc . "<p>The <code>node:fs</code> module enables interacting with the file system.</p>")
+         (modules
+          . [((textRaw . "Promises API") (name . "promises_api")
+              (methods
+               . [((textRaw . "`fsPromises.readFile(path[, options])`")
+                   (name . "readFile")
+                   (desc . "<p>Asynchronously reads.</p>"))]))
+             ((textRaw . "Synchronous API") (name . "synchronous_api")
+              (methods
+               . [((textRaw . "`fs.readFileSync(path[, options])`")
+                   (name . "readFileSync")
+                   (signatures
+                    . [((params
+                         . [((textRaw . "`path` {string|Buffer} filename or file descriptor")
+                             (name . "path"))
+                            ((textRaw . "`options` {Object|string}")
+                             (name . "options")
+                             (options
+                              . [((textRaw . "`encoding` {string|null} **Default:** `null`")
+                                  (name . "encoding"))]))])
+                        (return . ((textRaw . "Returns: {string|Buffer}"))))])
+                   (desc . "<p>Returns the contents of the <code>path</code>.</p><pre><code class=\"language-mjs\">readFileSync('x');</code></pre>"))]))
+             ((textRaw . "Common Objects") (name . "common_objects")
+              (classes
+               . [((textRaw . "Class: `fs.Stats`") (name . "fs.Stats")
+                   (methods
+                    . [((textRaw . "`stats.readFile()`") (name . "readFile")
+                        (desc . "<p>Not this one.</p>"))]))]))])
+         (stability . 2) (stabilityText . "Stable"))]))
+  "nodejs.org's JSON documentation of a module, in short.")
+
+(ert-deftest eglot-trx-docview-test-nodejs ()
+  "The `nodejs' source finds the entry in nodejs.org's JSON documentation."
+  (let ((json (json-parse-string (json-encode eglot-trx-docview-test--node-doc)
+                                 :object-type 'plist :null-object nil
+                                 :false-object nil)))
+    (should (equal (plist-get (eglot-trx-docview-javascript-node-entry
+                               json "fs" "readFileSync")
+                              :name)
+                   "readFileSync"))
+    (should (equal (plist-get (eglot-trx-docview-javascript-node-entry
+                               json "fs/promises" "readFile")
+                              :textRaw)
+                   "`fsPromises.readFile(path[, options])`"))
+    (should (equal (plist-get (eglot-trx-docview-javascript-node-entry
+                               json "fs" nil)
+                              :name)
+                   "fs"))
+    (should-not (eglot-trx-docview-javascript-node-entry json "fs" "nothing")))
+  (should (equal (eglot-trx-docview-javascript-node-anchor
+                  "`fs.readFileSync(path[, options])`")
+                 "fsreadfilesyncpath-options"))
+  (should (equal (eglot-trx-docview-javascript-node-urls "fs/promises" "22")
+                 '("https://nodejs.org/docs/latest-v22.x/api/fs.json"
+                   "https://nodejs.org/api/fs.json")))
+  (should (equal (eglot-trx-docview-javascript-node-urls "stream/web" nil)
+                 '("https://nodejs.org/api/webstreams.json")))
+  (let ((fetched nil)
+        (eglot-trx-docview-javascript--node-json nil)
+        result)
+    (cl-letf (((symbol-function 'eglot-trx-docview-fetch)
+               (lambda (url done)
+                 (push url fetched)
+                 (if (string-prefix-p "https://nodejs.org/api/" url)
+                     (funcall done 'ok (json-encode eglot-trx-docview-test--node-doc))
+                   ;; No documentation for that version.
+                   (funcall done 'error "HTTP 404"))
+                 nil)))
+      (with-temp-buffer
+        (delay-mode-hooks (js-mode))
+        (eglot-trx-docview-javascript--nodejs-request
+         '(:node-module "fs" :node-path "readFileSync" :node-version "99")
+         (lambda (status payload) (setq result (cons status payload))))
+        (eglot-trx-docview-test--settle (lambda () result))))
+    (should (equal (reverse fetched)
+                   '("https://nodejs.org/docs/latest-v99.x/api/fs.json"
+                     "https://nodejs.org/api/fs.json")))
+    (should (eq (car result) 'ok))
+    (let* ((text (let ((eglot-trx-docview-fill-width 70))
+                   (eglot-trx-docview-javascript--nodejs-render (cdr result))))
+           (plain (substring-no-properties text)))
+      (should (string-prefix-p "fs.readFileSync(path[, options])  nodejs.org\n"
+                               plain))
+      (should (equal (get-text-property (string-search "nodejs.org" text)
+                                        'button-data text)
+                     "https://nodejs.org/api/fs.html#fsreadfilesyncpath-options"))
+      (should (string-search "path <string|Buffer> filename or file descriptor"
+                             plain))
+      (should (string-search "encoding <string|null> Default: null" plain))
+      (should (string-search "Returns: <string|Buffer>" plain))
+      (should (string-search "Returns the contents of the path." plain))
+      (should (string-search "readFileSync('x');" plain)))))
+
+(ert-deftest eglot-trx-docview-test-js-sources ()
+  "JavaScript and TypeScript buffers get the JavaScript sources, in order."
+  (with-temp-buffer
+    (delay-mode-hooks (js-mode))
+    (should (equal (eglot-trx-docview--buffer-sources)
+                   '(lsp-hover mdn nodejs devdocs npm))))
+  (should (equal (sort (copy-sequence '(npm devdocs nodejs lsp-hover mdn))
+                       :key (lambda (name)
+                              (eglot-trx-docview-source-order
+                               (eglot-trx-docview--source name))))
+                 '(lsp-hover mdn nodejs devdocs npm)))
+  (should (eglot-trx-docview--language-mode-p "js" 'typescript-ts-mode))
+  (should (eglot-trx-docview--language-mode-p "mjs" 'js-ts-mode))
+  (should-not (eglot-trx-docview--language-mode-p "js" 'json-ts-mode))
+  (should (eglot-trx-docview--language-mode-p "py" 'python-ts-mode)))
 
 (ert-deftest eglot-trx-docview-test-extension ()
   "The `docview' extension is registered and turns the mode on."

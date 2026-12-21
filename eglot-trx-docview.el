@@ -34,7 +34,8 @@
 ;; - A *source* (`eglot-trx-docview-define-source') turns a subject
 ;;   into one section, asynchronously.  The generic sources are
 ;;   `lsp-hover' (here) and `devdocs' (eglot-trx-docview-devdocs);
-;;   `docs-rs', `pypi' and `javadoc' are per-language backends.
+;;   `docs-rs', `pypi', `javadoc', `npm', `mdn' and `nodejs' are
+;;   per-language backends.
 ;;   `eglot-trx-docview-sources-alist' chooses the sources per mode.
 ;; - A *view* shows the sections for one location.  The *following*
 ;;   view tracks the symbol at point in the most recently used buffer
@@ -94,6 +95,8 @@
   '(((rust-mode rust-ts-mode) lsp-hover docs-rs devdocs)
     ((python-mode python-ts-mode) lsp-hover devdocs pypi)
     ((java-mode java-ts-mode) lsp-hover javadoc devdocs)
+    ((js-mode js-ts-mode typescript-ts-base-mode)
+     lsp-hover mdn nodejs devdocs npm)
     (t lsp-hover devdocs))
   "Which sources the documentation view shows, per major mode.
 Each element is (MODES SOURCE...).  MODES is a major mode, a list of
@@ -1470,18 +1473,31 @@ this request, or nil."
       (when-let* ((class (or (dom-attr dom 'class)
                              (dom-attr (car (dom-by-tag dom 'code)) 'class))))
         (and (string-match
-              "\\(?:\\`\\|[ -]\\)\\(rust\\|python\\|py\\|java\\)\\(?:\\'\\| \\)"
+              (concat "\\(?:\\`\\|[ -]\\)"
+                      "\\(rust\\|python\\|py\\|java\\|javascript\\|[mc]?js"
+                      "\\|typescript\\|ts\\)\\(?:\\'\\| \\)")
               class)
              (match-string 1 class)))))
+
+(defun eglot-trx-docview--language-mode-p (lang mode)
+  "Non-nil if major MODE suits code in language LANG, a string.
+TypeScript modes suit JavaScript, a subset of TypeScript."
+  (let ((lang (pcase lang
+                ("py" "python")
+                ((or "javascript" "mjs" "cjs") "js")
+                ("ts" "typescript")
+                (_ lang)))
+        (name (symbol-name mode)))
+    (if (equal lang "js")
+        (string-match-p "\\`\\(?:js[-2]\\|rjsx-\\|typescript-\\|tsx-\\)" name)
+      (string-match-p (regexp-quote lang) name))))
 
 (defun eglot-trx-docview--shr-pre (dom)
   "Render the code block DOM, fontified like the source buffer if apt."
   (let* ((lang (eglot-trx-docview--pre-language dom))
          (mode eglot-trx-docview--code-mode)
          (code (and lang mode
-                    (string-match-p (regexp-quote
-                                     (if (equal lang "py") "python" lang))
-                                    (symbol-name mode))
+                    (eglot-trx-docview--language-mode-p lang mode)
                     (eglot-trx-docview--fontify
                      (string-trim-right (dom-inner-text dom)) mode))))
     (if (not code)
@@ -1631,5 +1647,7 @@ Return DOM."
 (require 'eglot-trx-docview-rust)
 (require 'eglot-trx-docview-python)
 (require 'eglot-trx-docview-java)
+(require 'eglot-trx-docview-javascript)
+(require 'eglot-trx-docview-c)
 
 ;;; eglot-trx-docview.el ends here

@@ -1,0 +1,1 @@
+((pages . ["container/vector/push_back" "container/deque/push_back"]) (entries . [((name . "std::vector::push_back") (path . "container/vector/push_back") (type . "Containers")) ((name . "std::deque::push_back") (path . "container/deque/push_back") (type . "Containers"))]))

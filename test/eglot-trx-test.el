@@ -14,6 +14,7 @@
 (require 'eglot-trx-zuban)
 (require 'eglot-trx-jdtls)
 (require 'eglot-trx-typescript)
+(require 'eglot-trx-clangd)
 (require 'python)  ; For the derived-mode relationships of python-ts-mode.
 (require 'typescript-ts-mode)  ; And of tsx-ts-mode.
 (require 'cc-mode)
@@ -2007,6 +2008,224 @@ It has no serverInfo yet, as before initialization."
                 'eglot-trx-typescript-local))
     (funcall (eglot-trx-extension-teardown ext))
     (should (equal eglot-semantic-token-modifiers '("readonly")))))
+
+;;;; clangd
+
+(defmacro eglot-trx-test--as-clangd (command &rest body)
+  "Run BODY with the fake server `srv' started with COMMAND.
+It has no serverInfo yet, as before initialization."
+  (declare (indent 1) (debug t))
+  `(cl-letf (((symbol-function 'eglot--server-info) (lambda (_) nil))
+             ((symbol-function 'jsonrpc--process) (lambda (_) 'proc))
+             ((symbol-function 'process-command) (lambda (_) ,command)))
+     ,@body))
+
+(ert-deftest eglot-trx-test-clangd-extensions-registered ()
+  (dolist (name '(clangd/semantic-tokens clangd/inactive-regions
+                  clangd/file-status clangd/commands clangd/debug))
+    (should (eglot-trx-extension-p (eglot-trx--extension name))))
+  (should (eq (eglot-trx--feature-for 'clangd/debug) 'eglot-trx-clangd)))
+
+(ert-deftest eglot-trx-test-clangd-server-p ()
+  (dolist (cmd '(("clangd") ("/usr/bin/clangd" "--background-index")
+                 ("clangd-18") ("/usr/lib/llvm-19/bin/clangd-19.1")))
+    (eglot-trx-test--as-clangd cmd
+      (should (eglot-trx-clangd--server-p 'srv))))
+  (dolist (cmd '(("ccls") ("clangd-wrapper") ("clang-format")))
+    (eglot-trx-test--as-clangd cmd
+      (should-not (eglot-trx-clangd--server-p 'srv))))
+  ;; Once initialized, by its name.
+  (eglot-trx-test--as-clangd '("wrapper")
+    (cl-letf (((symbol-function 'eglot--server-info)
+               (lambda (_) '(:name "clangd" :version "23.1.7"))))
+      (should (eglot-trx-clangd--server-p 'srv)))))
+
+(ert-deftest eglot-trx-test-clangd-init-options ()
+  (eglot-trx-test--with-config '((c-mode clangd/file-status))
+    (eglot-trx-mode 1)
+    (eglot-trx-test--as-clangd '("clangd")
+      (cl-letf (((symbol-function 'eglot--major-modes) (lambda (_) '(c-mode)))
+                ((symbol-function 'eglot--saved-initargs) (lambda (_) nil)))
+        (should (equal (eglot-initialization-options 'srv)
+                       '(:clangdFileStatus t)))
+        ;; The user's options are kept.
+        (cl-letf (((symbol-function 'eglot--saved-initargs)
+                   (lambda (_) '(:initializationOptions
+                                 (:fallbackFlags ["-std=c23"])))))
+          (should (equal (eglot-initialization-options 'srv)
+                         '(:fallbackFlags ["-std=c23"]
+                           :clangdFileStatus t)))))
+      ;; Other servers are left alone.
+      (cl-letf (((symbol-function 'eglot--major-modes) (lambda (_) '(c-mode)))
+                ((symbol-function 'eglot--saved-initargs) (lambda (_) nil))
+                ((symbol-function 'process-command) (lambda (_) '("ccls"))))
+        (should (hash-table-p (eglot-initialization-options 'srv)))))))
+
+(ert-deftest eglot-trx-test-clangd-client-capabilities ()
+  (eglot-trx-test--with-config '((c++-mode clangd/inactive-regions))
+    (eglot-trx-mode 1)
+    (cl-letf (((symbol-function 'eglot--major-modes) (lambda (_) '(c++-mode)))
+              ((symbol-function 'jsonrpc--process) (lambda (_) 'proc))
+              ((symbol-function 'process-command) (lambda (_) '("clangd"))))
+      (eglot-trx-test--with-fake-server srv
+        (let ((td (plist-get (eglot-client-capabilities srv) :textDocument)))
+          (should (equal (plist-get td :inactiveRegionsCapabilities)
+                         '(:inactiveRegions t)))
+          ;; Eglot's own are kept.
+          (should (plist-get td :hover)))
+        (cl-letf (((symbol-function 'process-command)
+                   (lambda (_) '("ccls"))))
+          (should-not (plist-get (plist-get (eglot-client-capabilities srv)
+                                            :textDocument)
+                                 :inactiveRegionsCapabilities)))))))
+
+(ert-deftest eglot-trx-test-clangd-semtok-setup ()
+  (let ((eglot-semantic-token-types '("class"))
+        (eglot-semantic-token-modifiers '("readonly"))
+        (eglot-trx--semtok-names nil)
+        (ext (eglot-trx--extension 'clangd/semantic-tokens)))
+    (funcall (eglot-trx-extension-setup ext))
+    (should (equal eglot-semantic-token-types
+                   '("class" "concept" "label" "unknown")))
+    (should (member "usedAsMutableReference" eglot-semantic-token-modifiers))
+    (should (eq (get 'eglot-semantic-concept 'face-alias)
+                'eglot-trx-clangd-concept))
+    (funcall (eglot-trx-extension-teardown ext))
+    (should (equal eglot-semantic-token-types '("class")))
+    (should (equal eglot-semantic-token-modifiers '("readonly")))))
+
+(defmacro eglot-trx-test--clangd-buffer (text &rest body)
+  "Run BODY in a temporary buffer holding TEXT, as clangd's buffer.
+Notifications for any URI find it, and its extensions are active."
+  (declare (indent 1) (debug t))
+  `(with-temp-buffer
+     (insert ,text)
+     (let ((buf (current-buffer)))
+       (cl-letf (((symbol-function 'eglot--find-buffer-visiting)
+                  (lambda (_server _path) buf))
+                 ((symbol-function 'eglot-trx-active-p) (lambda (_) t)))
+         ,@body))))
+
+(defun eglot-trx-test--range (l1 c1 l2 c2)
+  "Return an LSP Range from line L1, column C1 to line L2, column C2."
+  `(:start (:line ,l1 :character ,c1) :end (:line ,l2 :character ,c2)))
+
+(ert-deftest eglot-trx-test-clangd-inactive-regions ()
+  (eglot-trx-test--clangd-buffer "int a;\n#if 0\nint b;\n#endif\nint c;\n"
+    (setq-local eglot--docver 3)
+    (eglot-handle-notification
+     'srv 'textDocument/inactiveRegions
+     :textDocument '(:uri "file:///x.c" :version 3)
+     :regions (vector (eglot-trx-test--range 2 0 2 6)))
+    ;; The whole line, with its newline.
+    (should (equal (mapcar (lambda (o) (cons (overlay-start o) (overlay-end o)))
+                           eglot-trx-clangd--inactive-overlays)
+                   '((14 . 21))))
+    (should (equal (buffer-substring 14 21) "int b;\n"))
+    ;; Regions of another version are ignored.
+    (eglot-handle-notification
+     'srv 'textDocument/inactiveRegions
+     :textDocument '(:uri "file:///x.c" :version 2) :regions [])
+    (should (= 1 (length eglot-trx-clangd--inactive-overlays)))
+    ;; Without a version, they are taken.
+    (eglot-handle-notification
+     'srv 'textDocument/inactiveRegions
+     :textDocument '(:uri "file:///x.c") :regions [])
+    (should-not eglot-trx-clangd--inactive-overlays)
+    (should-not (overlays-in (point-min) (point-max)))
+    ;; Disabling removes them; enabling shows the last ones again.
+    (setq eglot-trx-clangd--inactive-regions
+          (list (eglot-trx-test--range 4 0 4 6)))
+    (eglot-trx-clangd--show-inactive)
+    (should (= 1 (length (overlays-in (point-min) (point-max)))))
+    (eglot-trx-clangd--remove-inactive)
+    (should-not (overlays-in (point-min) (point-max)))))
+
+(ert-deftest eglot-trx-test-clangd-file-status ()
+  (should (equal (eglot-trx-clangd--status-string nil) ""))
+  (should (equal (eglot-trx-clangd--status-string "idle") ""))
+  (let ((s (eglot-trx-clangd--status-string
+            "parsing includes, running Update")))
+    (should (equal (substring-no-properties s) "clangd:parsing includes"))
+    (should (equal (get-text-property 0 'help-echo s)
+                   "clangd: parsing includes, running Update")))
+  (eglot-trx-test--clangd-buffer ""
+    (eglot-handle-notification 'srv 'textDocument/clangd.fileStatus
+                               :uri "file:///x.c" :state "building AST")
+    (should (equal eglot-trx-clangd--file-status "building AST"))
+    (let ((eglot-mode-line-format '(eglot-mode-line-session)))
+      (eglot-trx-clangd--status-enable)
+      (eglot-trx-clangd--status-enable)
+      (should (equal eglot-mode-line-format
+                     '(eglot-mode-line-session eglot-trx-clangd-mode-line)))
+      ;; `format-mode-line' gives "" in --batch, so call what it would.
+      (should (equal (eglot-trx-clangd--mode-line) "clangd:building AST"))
+      (eglot-trx-clangd--status-disable)
+      (should (equal eglot-mode-line-format '(eglot-mode-line-session)))
+      (should-not eglot-trx-clangd--file-status))))
+
+(ert-deftest eglot-trx-test-clangd-qualified-name ()
+  (should (equal (eglot-trx-clangd-qualified-name
+                  '(:name "push_back" :containerName "std::vector::"))
+                 "std::vector::push_back"))
+  (should (equal (eglot-trx-clangd-qualified-name
+                  '(:name "printf" :containerName nil))
+                 "printf"))
+  (should (equal (eglot-trx-clangd-qualified-name
+                  '(:name "main" :containerName ""))
+                 "main"))
+  (should-not (eglot-trx-clangd-qualified-name '(:containerName "std::"))))
+
+(ert-deftest eglot-trx-test-clangd-ast ()
+  (let ((source (generate-new-buffer " *src*")))
+    (unwind-protect
+        (with-temp-buffer
+          (with-current-buffer source (insert "  v.push_back(1);\n"))
+          (eglot-trx-clangd--insert-ast
+           ;; As sent by clangd 23.
+           `(:role "expression" :kind "Member" :detail "push_back"
+             :range ,(eglot-trx-test--range 0 2 0 13)
+             :children [(:role "expression" :kind "DeclRef" :detail "v"
+                         :range ,(eglot-trx-test--range 0 2 0 3))
+                        (:role "type" :kind "Builtin")])
+           source 0)
+          (should (equal (buffer-string)
+                         "Member push_back (expression)
+  DeclRef v (expression)
+  Builtin (type)\n"))
+          (goto-char (point-min))
+          (forward-line 1)
+          (let ((b (button-at (+ 2 (point)))))
+            (should (eq (button-get b 'source) source))
+            (should (= 3 (button-get b 'beg)))
+            (should (= 4 (button-get b 'end))))
+          ;; Without a range, no button.
+          (forward-line 1)
+          (should-not (button-at (+ 2 (point)))))
+      (kill-buffer source))))
+
+(ert-deftest eglot-trx-test-clangd-memory ()
+  (with-temp-buffer
+    (let ((eglot-trx-clangd-memory-threshold 1000))
+      (eglot-trx-clangd--insert-memory
+       "clangd"
+       '(:_self 0 :_total 6100
+         :clangd_server (:_self 100 :_total 6000
+                         :dynamic_index (:_self 4000 :_total 4000)
+                         :tuscheduler (:_self 1900 :_total 1900)
+                         :a (:_self 50 :_total 50))
+         :file:///tmp/x.cpp (:_self 60 :_total 60)
+         :other (:_self 40 :_total 40))
+       0))
+    ;; Sizes are in units of 1024 bytes; grouped entries are indented
+    ;; like their siblings.
+    (should (equal (buffer-string)
+                   "       6k  clangd
+     5.9k    clangd_server
+     3.9k      dynamic_index
+     1.9k      tuscheduler
+       50      1 smaller entry
+      100    2 smaller entries\n"))))
 
 (provide 'eglot-trx-test)
 ;;; eglot-trx-test.el ends here

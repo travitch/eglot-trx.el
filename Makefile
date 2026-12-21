@@ -17,10 +17,11 @@ compile:
 test: compile
 	$(EASK) test ert $(UNIT_TESTS)
 
-# Runs against real language servers (ty, zuban, rust-analyzer, jdtls, and
-# TypeScript 7's tsc --lsp); tests for a server that is not installed are
-# skipped.  Servers are found on PATH, or in $EGLOT_TRX_TY, $EGLOT_TRX_ZUBAN,
-# $EGLOT_TRX_RUST_ANALYZER, $EGLOT_TRX_JDTLS and $EGLOT_TRX_TSC.
+# Runs against real language servers (ty, zuban, rust-analyzer, jdtls,
+# TypeScript 7's tsc --lsp and clangd); tests for a server that is not
+# installed are skipped.  Servers are found on PATH, or in $EGLOT_TRX_TY,
+# $EGLOT_TRX_ZUBAN, $EGLOT_TRX_RUST_ANALYZER, $EGLOT_TRX_JDTLS, $EGLOT_TRX_TSC
+# and $EGLOT_TRX_CLANGD.
 test-integration: compile
 	$(EASK) test ert $(INTEGRATION_TESTS)
 

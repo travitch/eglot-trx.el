@@ -25,7 +25,10 @@ Requires Emacs 31.1 and Eglot 1.24 or later.
     'folding 'selection-range 'will-rename
     'workspace-diagnostics 'diagnostic-docs 'docview
     'ty/semantic-tokens 'ty/debug-info 'ty/workspace-diagnostics)
-  (eglot-trx-enable '(c-ts-mode c++-ts-mode) 'folding 'selection-range)
+  (eglot-trx-enable '(c-mode c++-mode c-ts-base-mode)
+    'folding 'selection-range 'diagnostic-docs 'docview
+    'clangd/semantic-tokens 'clangd/inactive-regions 'clangd/file-status
+    'clangd/commands 'clangd/debug)
   (eglot-trx-enable '(rust-mode rust-ts-mode)
     'folding 'selection-range 'will-rename 'diagnostic-refresh 'code-lens 'docview
     'rust-analyzer/code-lens 'rust-analyzer/semantic-tokens 'rust-analyzer/commands
@@ -42,7 +45,8 @@ Requires Emacs 31.1 and Eglot 1.24 or later.
   (keymap-set eglot-mode-map "C-c e t" 'eglot-trx-command-map)
   (keymap-set eglot-trx-command-map "R" 'eglot-trx-rust-analyzer-command-map)
   (keymap-set eglot-trx-command-map "J" 'eglot-trx-jdtls-command-map)
-  (keymap-set eglot-trx-command-map "T" 'eglot-trx-typescript-command-map))
+  (keymap-set eglot-trx-command-map "T" 'eglot-trx-typescript-command-map)
+  (keymap-set eglot-trx-command-map "C" 'eglot-trx-clangd-command-map))
 #+end_src
 
 ~eglot-trx-enable~ takes a major mode, a list of major modes, or ~t~ (meaning
@@ -137,6 +141,9 @@ several sources, each in its own section:
 | ~devdocs~   | Documents installed with the [[https://github.com/astoff/devdocs.el][devdocs]] package (~M-x devdocs-install~), offline   |
 | ~docs-rs~   | Rust: the item's rustdoc page on docs.rs or doc.rust-lang.org, or its local copy (rust-analyzer) |
 | ~pypi~      | Python: the PyPI page of the installed package that defines the symbol                     |
+| ~npm~       | JavaScript/TypeScript: the package defining the symbol, from node_modules or the npm registry |
+| ~mdn~       | JavaScript/TypeScript: the MDN page of a built-in (=Array.prototype.map=) or Web API       |
+| ~nodejs~    | JavaScript/TypeScript: the nodejs.org documentation of a Node.js API (=fs.readFileSync=)  |
 
 =C-c e t v= (~eglot-trx-docview-toggle~) shows and hides the view. While it is
 shown it follows point: moving to another symbol updates it, moving within a
@@ -174,8 +181,14 @@ is moved to a window. In a view:
 *Sources per mode.* ~eglot-trx-docview-sources-alist~ maps major modes to
 sources. By default Rust buffers show ~lsp-hover~, ~docs-rs~ and ~devdocs~,
 Python buffers ~lsp-hover~, ~devdocs~ and ~pypi~, Java buffers ~lsp-hover~,
-~javadoc~ and ~devdocs~, and other buffers ~lsp-hover~ and ~devdocs~. Sections
-are ordered by source: hover, Rust documentation or Javadoc, DevDocs, PyPI.
+~javadoc~ and ~devdocs~, JavaScript and TypeScript buffers (~js-mode~,
+~js-ts-mode~, ~typescript-ts-mode~, ~tsx-ts-mode~) ~lsp-hover~, ~mdn~, ~nodejs~,
+~devdocs~ and ~npm~, and other buffers ~lsp-hover~ and ~devdocs~. The order of
+the list does not matter: sections are ordered by each source's ~:order~
+(lower first), which is 10 for hover, 20 for Rust documentation or Javadoc, 24
+for MDN, 26 for Node.js, 30 for DevDocs and 40 for PyPI and npm. So the
+language's own reference comes right after the hover, and the package's page,
+often long, last.
 
 Notes:
 
@@ -191,7 +204,27 @@ Notes:
   =dist-info= directory. With jdtls, the definition's =jdt://= URI gives the
   class, its jar, Maven coordinates and the javadoc location jdtls computed;
   the hover's signature gives the member and its parameter types, and names
-  such as =String.toUpperCase= for DevDocs (=openjdk~25=).
+  such as =String.toUpperCase= for DevDocs (=openjdk~25=). With clangd, the
+  symbol's qualified names (=std::vector::push_back=, from clangd's
+  =textDocument/symbolInfo=), which is how DevDocs's C++ document (=cpp=, from
+  cppreference) names its entries; =push_back= alone is ambiguous there. In
+  JavaScript and TypeScript buffers, with any server, the dotted expression at point, with the
+  bindings of imports and requires resolved (=import * as fs from "node:fs"=,
+  =import { join as j } from "path"=, default imports, =const x =
+  require("y")=), gives =fs.readFileSync= or =path.join=; then the definition:
+  - in =node_modules=, it gives the package (=@org/pkg= for scoped ones), its
+    version and directory, from its =package.json=. A declaration of
+    =@types/foo= is attributed to =foo=: with TypeScript 7's server, through
+    the JavaScript source it finds (=custom/textDocument/sourceDefinition=,
+    as ~typescript/source-definition~ does), otherwise by name;
+  - in TypeScript's lib files (=lib.es5.d.ts=, =lib.dom.d.ts=...), it is a
+    built-in, named from its declaration: =Array.prototype.map=,
+    =Promise.resolve=, =Math.max=, =Document.querySelector= (members of DOM
+    mixins such as =ParentNode= get the type of the object they are accessed
+    on, when it is a global such as =document=);
+  - in =@types/node=, or for an import of a built-in module (=node:fs=,
+    =path=), it is a Node.js API; =@types/node='s version gives the Node.js
+    version.
 - *devdocs*: the documents searched are those of ~devdocs-current-docs~ if it
   is set, else the installed ones matching ~eglot-trx-docview-devdocs-alist~
   for the mode (=python~3.14= for Python, newest version first). The view
@@ -227,6 +260,25 @@ Notes:
 - *pypi*: shows the package's summary, links and description (its README; set
   ~eglot-trx-docview-pypi-description~ to nil to leave it out). Nothing is
   shown for the standard library or project files.
+- *npm*: shows the package's description, links (npm, homepage, repository)
+  and license, and its README (set ~eglot-trx-docview-npm-readme~ to nil to
+  leave it out). It reads them from the package's =package.json= and README in
+  =node_modules=, offline; only a package that is not installed (say, one only
+  =@types= describes) is fetched from the registry
+  (=https://registry.npmjs.org/NAME/VERSION=), without its README, which the
+  registry only serves within the whole package document, megabytes for
+  popular packages.
+- *mdn*: shows the MDN page of a built-in or Web API, up to its examples
+  (~eglot-trx-docview-mdn-examples~ includes them), in
+  ~eglot-trx-docview-mdn-locale~. The page is read as JSON (its =index.json=);
+  if it is not where the name says, MDN's search is asked for it.
+- *nodejs*: shows the documentation of a Node.js API from nodejs.org's JSON
+  documentation (=fs.json=...), for the version of =@types/node= if there is
+  one, else the current one.
+- *mdn*, *nodejs* and *devdocs*: DevDocs' =javascript=, =dom= and =node=
+  documents are made of the same pages, offline. When the ~devdocs~ section
+  documents the symbol, ~mdn~ and ~nodejs~ stay empty; set
+  ~eglot-trx-docview-javascript-prefer-devdocs~ to nil to show them anyway.
 - *Caching*: fetched pages are kept for ~eglot-trx-docview-cache-ttl~ seconds
   (an hour), and failed fetches (a package not on PyPI, no network) are not
   retried for ~eglot-trx-docview-failure-ttl~ seconds (an hour too); =M-x
@@ -238,8 +290,9 @@ Notes:
   being fetched share the fetch, which is aborted only if all of them are
   cancelled. Local files are read directly, never cached.
 - *Network*: set ~eglot-trx-docview-network~ to nil to never fetch anything;
-  ~docs-rs~ and ~javadoc~ then only use local documentation, and ~pypi~ shows
-  nothing.
+  ~docs-rs~ and ~javadoc~ then only use local documentation, ~npm~ only
+  installed packages, and ~pypi~, ~mdn~ and ~nodejs~ show nothing (but what
+  is cached).
 - *Writing sources*: ~eglot-trx-docview-define-source~ defines a source by a
   request function, which gets the subject and a callback and returns a
   canceller, and a render function. ~eglot-trx-docview-subject-functions~ lets
@@ -546,6 +599,63 @@ Notes:
 - It is recognized by its name once started, and before that by its command
   line (=tsc= or =tsgo= with =--lsp=, so =npx tsc --lsp --stdio= works too).
 
+** clangd
+
+For [[https://clangd.llvm.org][clangd]], the language server of LLVM for C, C++ and Objective-C.
+
+| Extension                 | Effect                                                                                                      |
+|---------------------------+-------------------------------------------------------------------------------------------------------------|
+| ~clangd/semantic-tokens~  | Fontifies clangd's non-standard tokens: concepts and labels; arguments passed by non-const reference or pointer are underlined, virtual methods slanted. |
+| ~clangd/inactive-regions~ | Shades code the preprocessor skips (=#if 0=, =#ifdef= branches not taken), with the file's real compile flags. |
+| ~clangd/file-status~      | Shows in the mode line what clangd is doing with the file (=clangd:parsing includes=, =clangd:building AST=). |
+| ~clangd/commands~         | Switch between a source file and its header; the qualified name and USR of the symbol at point.            |
+| ~clangd/debug~            | Shows clang's AST of the code at point, and clangd's memory usage.                                           |
+
+The commands are in ~eglot-trx-clangd-command-map~:
+
+| Key | Command                                  |                                                                |
+|-----+------------------------------------------+----------------------------------------------------------------|
+| =o= | ~eglot-trx-clangd-switch-source-header~  | Visit the header of a source file, or the reverse (=C-u=: other window) |
+| =i= | ~eglot-trx-clangd-symbol-info~           | Qualified name and USR of the symbol at point (=C-u=: copy the name) |
+| =a= | ~eglot-trx-clangd-view-ast~              | AST of the region, or of the innermost node at point (=C-u=: clang's dump) |
+| =m= | ~eglot-trx-clangd-memory-usage~          | What clangd's memory is used for                               |
+
+#+begin_src emacs-lisp
+(eglot-trx-enable '(c-mode c++-mode c-ts-base-mode)
+  'folding 'selection-range 'diagnostic-docs 'docview
+  'clangd/semantic-tokens 'clangd/inactive-regions 'clangd/file-status
+  'clangd/commands 'clangd/debug)
+#+end_src
+
+~c-ts-base-mode~ covers ~c-ts-mode~ and ~c++-ts-mode~. Of the generic
+extensions, ~folding~, ~selection-range~, ~diagnostic-docs~ and ~docview~ apply
+to clangd: clang-tidy diagnostics link to the documentation of their check
+(configure clang-tidy in a =.clangd= file), and the documentation view finds
+C++ entries of DevDocs by their qualified names (see [[*Documentation view][Documentation view]]).
+clangd has no code lenses, workspace or pull diagnostics, or file rename
+operations, so the other generic extensions never activate.
+
+Notes:
+- ~clangd/inactive-regions~ and ~clangd/file-status~ need capabilities or
+  initialization options sent when the server starts: restart a running
+  server (=M-x eglot-reconnect=).
+- When told the client shows inactive regions, clangd stops sending semantic
+  tokens of type =comment= for them, so they are shaded by
+  ~eglot-trx-clangd-inactive-code~ only.
+- The faces are in the customization group ~eglot-trx-clangd~. Several
+  modifiers have empty faces by default, for you to customize: =deduced=
+  (types written =auto=), =dependentName=, =constructorOrDestructor=,
+  =userDefined= (overloaded operators) and the scopes =functionScope=,
+  =classScope=, =fileScope= and =globalScope= (to tell locals from globals,
+  say). The =bracket= type (angle brackets of templates) is left to the major
+  mode. Eglot uses one face per token name, so =label= gets the face of
+  whichever of ~clangd/semantic-tokens~ and ~rust-analyzer/semantic-tokens~
+  is set up first.
+- ~eglot-trx-clangd-memory-usage~ groups entries smaller than
+  ~eglot-trx-clangd-memory-threshold~ (1 MiB).
+- clangd is recognized by its name once started, and before that by its
+  command line (=clangd=, or =clangd-18= as some distributions install it).
+
 * Writing extensions
 
 #+begin_src emacs-lisp
@@ -634,9 +744,10 @@ make all               # compile, checkdoc, package-lint, unit tests
 make test-integration  # against real servers (skipped if not installed)
 #+end_src
 
-The integration tests run against ty, zuban, rust-analyzer, jdtls and
-TypeScript's native server, found on =PATH= or in the environment variables
-=EGLOT_TRX_TY=, =EGLOT_TRX_ZUBAN=, =EGLOT_TRX_RUST_ANALYZER=, =EGLOT_TRX_JDTLS=
-and =EGLOT_TRX_TSC= (=tsc= of TypeScript 7 or later; an older =tsc= is
-skipped, as are the TypeScript tests without the TypeScript and TSX
-tree-sitter grammars).
+The integration tests run against ty, zuban, rust-analyzer, jdtls,
+TypeScript's native server and clangd, found on =PATH= or in the environment
+variables =EGLOT_TRX_TY=, =EGLOT_TRX_ZUBAN=, =EGLOT_TRX_RUST_ANALYZER=,
+=EGLOT_TRX_JDTLS=, =EGLOT_TRX_TSC= (=tsc= of TypeScript 7 or later; an older
+=tsc= is skipped, as are the TypeScript tests without the TypeScript and TSX
+tree-sitter grammars) and =EGLOT_TRX_CLANGD= (the clangd tests need a C++
+standard library too).

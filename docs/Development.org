@@ -1,0 +1,97 @@
+#+TITLE: eglot-trx development
+
+* Writing extensions
+
+#+begin_src emacs-lisp
+(eglot-trx-define-extension myserver/thing
+  "One-line description shown by `eglot-trx-status'."
+  :servers '("myserver")            ; serverInfo names; omit for any server
+  :server-p #'my-server-p           ; (lambda (server) BOOL), for servers
+                                    ; without serverInfo
+  :capability '(:someProvider)      ; capability path required to activate
+  :setup #'my-global-setup          ; once, when first enabled
+  :teardown #'my-global-teardown    ; when `eglot-trx-mode' is turned off
+  :enable #'my-buffer-enable        ; in each buffer where it activates
+  :disable #'my-buffer-disable      ; in each buffer where it deactivates
+  :init-options #'my-init-options   ; (lambda (server) PLIST) merged into
+                                    ; initializationOptions at startup
+  :client-capabilities #'my-caps    ; (lambda (server) PLIST) merged into
+                                    ; the client capabilities Eglot sends
+  :workspace-configuration #'my-conf) ; (lambda (server) PLIST) merged into
+                                    ; the workspace configuration
+#+end_src
+
+An extension with ~:servers~, ~:server-p~ or both works with a server that
+either matches; with neither, it works with any server. ~:server-p~ is for
+servers that send no =serverInfo= (typescript-language-server, for one), and
+typically calls ~eglot-trx-server-command-p~, e.g. ~(lambda (server)
+(eglot-trx-server-command-p server "typescript-language-server"))~.
+
+~:init-options~ and ~:client-capabilities~ functions run before the server has
+said who it is, so server-specific ones should check the server's identity
+with ~eglot-trx-server-command-p~. Extra arguments to it must also appear in
+the command line after the program, for programs that are a language server
+only with some option: ~(eglot-trx-server-command-p server "tsc" "--lsp")~.
+
+~:workspace-configuration~ is for settings that a server only reads with
+=workspace/configuration= or =workspace/didChangeConfiguration=, not from its
+initialization options. The function is called only for initialized servers
+the extension is enabled and usable for, and returns a plist in the format of
+~eglot-workspace-configuration~. It is merged recursively into the
+configuration Eglot sends (and shows with ~eglot-show-workspace-configuration~);
+the user's ~eglot-workspace-configuration~ wins, then earlier extensions'. This
+works by advising Eglot's internal ~eglot--workspace-configuration-plist~ while
+~eglot-trx-mode~ is on, since Eglot has no public hook for it.
+
+When a server asks for a configuration section with =workspace/configuration=,
+eglot-trx also resolves dotted sections such as =java.format.tabSize= as nested
+objects (=(:java (:format (:tabSize 4)))=), which Eglot does not. Values that
+must be computed (from the buffer of the item's scope, say) are answered by
+functions registered with ~eglot-trx-add-configuration-handler~:
+
+#+begin_src emacs-lisp
+(eglot-trx-add-configuration-handler 'myserver/thing
+  (lambda (server section path)       ; PATH is the scopeUri's file, or nil
+    (when (equal section "myserver.tabSize")
+      (when-let* ((buf (and path (find-buffer-visiting path))))
+        (plist-get (eglot-trx-formatting-options buf) :tabSize)))))
+#+end_src
+
+A handler is only asked for servers its extension is enabled and usable for,
+and only when the configuration (the user's and extensions') does not set the
+section, so it can be registered when the file is loaded. Return nil for no
+answer, and =:json-false= for false. ~eglot-trx-remove-configuration-handler~
+undoes it. ~eglot-trx-formatting-options~ returns LSP =FormattingOptions=
+(=:tabSize=, =:insertSpaces=) for a buffer, from its mode's indentation
+variable (see ~eglot-trx-indent-offset-variables~), ~c-basic-offset~ in CC Mode
+buffers, or ~tab-width~.
+
+Commands that a server expects the client to implement (in code lenses or code
+actions) are registered with ~eglot-trx-add-client-command~, from ~:setup~, and
+removed with ~eglot-trx-remove-client-command~; Eglot then runs them instead of
+sending =workspace/executeCommand=.
+
+To fontify non-standard semantic tokens, call ~eglot-trx-add-semtok~ from
+~:setup~ with alists of token names and faces, ~eglot-trx-remove-semtok~ from
+~:teardown~, and use ~eglot-trx-semtok-refontify~ as ~:enable~.
+
+A server-specific extension named =SERVER/NAME= should be defined in
+=eglot-trx-SERVER.el=, which ends with ~(provide 'eglot-trx-SERVER)~. Commands
+should call ~(eglot-trx-require-active 'NAME)~ first. Extensions that act on files
+rather than buffers can use ~eglot-trx-enabled-for-server-p~.
+
+* Development
+
+#+begin_src sh
+make deps              # once: install package-lint
+make all               # compile, checkdoc, package-lint, unit tests
+make test-integration  # against real servers (skipped if not installed)
+#+end_src
+
+The integration tests run against ty, zuban, rust-analyzer, jdtls,
+TypeScript's native server and clangd, found on =PATH= or in the environment
+variables =EGLOT_TRX_TY=, =EGLOT_TRX_ZUBAN=, =EGLOT_TRX_RUST_ANALYZER=,
+=EGLOT_TRX_JDTLS=, =EGLOT_TRX_TSC= (=tsc= of TypeScript 7 or later; an older
+=tsc= is skipped, as are the TypeScript tests without the TypeScript and TSX
+tree-sitter grammars) and =EGLOT_TRX_CLANGD= (the clangd tests need a C++
+standard library too).

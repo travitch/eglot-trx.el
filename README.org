@@ -5,12 +5,12 @@
 This package includes substantial LLM-generated code.
 #+end_quote
 
-Unobtrusive extensions for [[https://github.com/joaotavora/eglot][Eglot]]. They add support for LSP features that
-Eglot doesn't use on its own, plus extras for specific language servers.
+Unobtrusive extensions for [[https://github.com/joaotavora/eglot][Eglot]]: support for LSP features Eglot doesn't use
+on its own, plus extras for specific language servers.
 
-Nothing changes until you enable extensions for some major modes. An enabled
-extension only turns on in a buffer whose server advertises the capability it
-needs (and respects ~eglot-ignored-server-capabilities~).
+Nothing changes until you enable extensions for some major modes, and an
+enabled extension only turns on where the server advertises the capability it
+needs (respecting ~eglot-ignored-server-capabilities~).
 
 * Setup
 
@@ -49,705 +49,222 @@ Requires Emacs 31.1 and Eglot 1.24 or later.
   (keymap-set eglot-trx-command-map "C" 'eglot-trx-clangd-command-map))
 #+end_src
 
-~eglot-trx-enable~ takes a major mode, a list of major modes, or ~t~ (meaning
-every mode), followed by extension names. Derived modes are included.
-Misspelled extension names signal an error at startup. The resulting
-configuration is stored in the customizable variable ~eglot-trx-extensions~.
-
+~eglot-trx-enable~ takes a major mode, a list of them, or ~t~ (every mode),
+then extension names; derived modes are included, and misspelled names signal
+an error. The result is stored in the customizable ~eglot-trx-extensions~.
 =M-x eglot-trx-status= shows which extensions are active in the current buffer,
-and why any that aren't are inactive.
+and why the others aren't.
 
 * Generic extensions
 
-| Extension               | LSP feature                                | Commands                                                         |
-|-------------------------+--------------------------------------------+------------------------------------------------------------------|
-| ~folding~               | =textDocument/foldingRange=                | Hideshow's: ~hs-toggle-hiding~, ~hs-hide-all~, ~hs-hide-level~, ... |
-| ~selection-range~       | =textDocument/selectionRange=              | ~eglot-trx-expand-region~, ~eglot-trx-contract-region~           |
-| ~will-rename~           | =workspace/willRenameFiles=, =didRenameFiles= | ~eglot-trx-rename-file~ (Dired and Wdired renames work too)       |
-| ~workspace-diagnostics~ | =workspace/diagnostic=                     | ~eglot-trx-workspace-diagnostics~                                |
-| ~diagnostic-docs~       | Diagnostic =codeDescription=               | ~eglot-trx-browse-diagnostic-docs~                               |
-| ~diagnostic-refresh~    | =workspace/diagnostic/refresh=             |                                                                  |
-| ~code-lens~             | =textDocument/codeLens=                    | Click a lens or its marker, or ~eglot-trx-code-lens-execute~     |
-| ~docview~               | Hover, definition, and more                | ~eglot-trx-docview-toggle~; see [[*Documentation view][Documentation view]]             |
+| Extension               | LSP feature                                   | Commands                                                            |
+|-------------------------+-----------------------------------------------+---------------------------------------------------------------------|
+| ~folding~               | =textDocument/foldingRange=                   | Hideshow's: ~hs-toggle-hiding~, ~hs-hide-all~, ~hs-hide-level~, ... |
+| ~selection-range~       | =textDocument/selectionRange=                 | ~eglot-trx-expand-region~, ~eglot-trx-contract-region~              |
+| ~will-rename~           | =workspace/willRenameFiles=, =didRenameFiles= | ~eglot-trx-rename-file~ (Dired and Wdired renames work too)         |
+| ~workspace-diagnostics~ | =workspace/diagnostic=                        | ~eglot-trx-workspace-diagnostics~                                   |
+| ~diagnostic-docs~       | Diagnostic =codeDescription=                  | ~eglot-trx-browse-diagnostic-docs~                                  |
+| ~diagnostic-refresh~    | =workspace/diagnostic/refresh=                |                                                                     |
+| ~code-lens~             | =textDocument/codeLens=                       | Click a lens or its marker, or ~eglot-trx-code-lens-execute~        |
+| ~docview~               | Hover, definition, and more                   | ~eglot-trx-docview-toggle~; see [[*Documentation view][Documentation view]]                |
 
-- *folding*: makes ~hs-minor-mode~ fold the server's ranges instead of what
-  the major mode would fold. Turn on hideshow as usual (e.g.
-  ~(add-hook 'python-base-mode-hook #'hs-minor-mode)~). It doesn't matter
-  whether it starts before or after Eglot connects. All of hideshow works:
-  isearch, ~hs-hide-level~, and the fringe or margin indicators
-  (~hs-show-indicators~). Ranges of kind =comment= are treated as hideshow
-  comments, so ~hs-hide-comments-when-hiding-all~ applies to them. The first
-  line of a range stays visible, unless the server gives character positions
-  (as servers for brace languages usually do, giving =f() {...}=). The ranges
-  are requested asynchronously after each change Eglot sends the server.
-  When Eglot stops managing the buffer, hideshow goes back to the major mode's
-  own folding.
+Folding ranges and code lenses are requested asynchronously after each change
+Eglot sends the server.
+
+- *folding*: ~hs-minor-mode~ folds the server's ranges instead of the major
+  mode's; turn it on as usual (e.g. ~(add-hook 'python-base-mode-hook
+  #'hs-minor-mode)~), before or after Eglot connects. All of hideshow works,
+  including isearch and the indicators (~hs-show-indicators~), and =comment=
+  ranges obey ~hs-hide-comments-when-hiding-all~. The first line of a range
+  stays visible unless the server gives character positions (giving
+  =f() {...}=). When Eglot stops managing the buffer, the major mode's folding
+  returns.
 - *selection-range*: with ~repeat-mode~, keep pressing === or =-= after the
   first expansion.
-- *will-rename*: before a file or directory is renamed, the server is asked
-  for edits (e.g. updating imports of a renamed module). These are applied like
-  any Eglot edit, so ~eglot-confirm-server-edits~ applies. Set
-  ~eglot-trx-rename-advise-dired~ to nil to only use ~eglot-trx-rename-file~.
-- *workspace-diagnostics*: diagnostics for project files that aren't open are
-  added to ~flymake-show-project-diagnostics~. Set
+- *will-rename*: the server is asked for edits before a file or directory is
+  renamed (e.g. to update imports), applied like any Eglot edit (see
+  ~eglot-confirm-server-edits~). Set ~eglot-trx-rename-advise-dired~ to nil to
+  only use ~eglot-trx-rename-file~.
+- *workspace-diagnostics*: adds diagnostics for unopened project files to
+  ~flymake-show-project-diagnostics~. Set
   ~eglot-trx-workspace-diagnostics-on-save~ to refresh them on every save.
-- *diagnostic-docs*: Eglot doesn't tell servers it supports
-  diagnostic documentation links. This extension does, and the command opens
-  the link (e.g. https://ty.dev/rules#unresolved-reference).
-- *code-lens*: shows the server's code lenses ("Run Test", "3 implementations")
-  in the face ~eglot-trx-code-lens~. The lenses that /apply at point/ are those
-  on its line or, if there are none, those of the innermost lens whose range
-  contains point. Servers often give a lens only the range of a function's
-  name, so a lens's range is extended to the end of the defun on its line
-  (as the major mode's ~end-of-defun~ sees it): inside a test function, its
-  "Run Test" applies. How they are shown depends on
-  ~eglot-trx-code-lens-display~:
-  - ~eldoc~ (the default): the lenses that apply at point are shown by ElDoc,
-    after Eglot's documentation, in the echo area or wherever
-    ~eldoc-display-functions~ shows it (~eldoc-doc-buffer~, eldoc-box, ...).
-  - ~above~: on a line above the code they are about.
-  - ~end-of-line~: at the end of that line.
-  - ~header-line~: the lenses that apply at point, in the header line.
-  Lines with lenses are also marked in the left margin with
-  ~eglot-trx-code-lens-indicator-string~ (in the face
-  ~eglot-trx-code-lens-indicator~). Hovering over the marker lists the line's
-  lenses, and clicking it runs one. Set ~eglot-trx-code-lens-indicator~ to
-  ~right-margin~ to use the other margin (if Flymake uses the left one in a
-  terminal, say), or to nil for no markers. The margin is widened by the
-  marker's width while the extension is active. Set these options with
-  Customize or ~setopt~ to update buffers already showing lenses.
+- *diagnostic-docs*: tells servers the client supports diagnostic
+  documentation links (Eglot doesn't), and opens them (e.g.
+  https://ty.dev/rules#unresolved-reference).
+- *diagnostic-refresh*: when a pull-diagnostics server says its diagnostics
+  are out of date (rust-analyzer after indexing, say), requests them again for
+  open buffers, and for unopened files if ~workspace-diagnostics~ is in use.
+  Eglot ignores these requests.
+- *code-lens*: shows the server's lenses ("Run Test", "3 implementations") in
+  the face ~eglot-trx-code-lens~. The lenses that /apply at point/ are those on
+  its line, or else those of the innermost lens containing point; a lens's
+  range is extended to the end of the defun on its line, so a "Run Test"
+  applies throughout its test. ~eglot-trx-code-lens-display~ chooses where
+  they are shown:
+  - ~eldoc~ (default): the lenses at point, after Eglot's documentation,
+    wherever ElDoc shows it;
+  - ~above~ or ~end-of-line~: above or at the end of the line they are about;
+  - ~header-line~: the lenses at point, in the header line.
+  Lines with lenses also get ~eglot-trx-code-lens-indicator-string~ in the
+  margin (face ~eglot-trx-code-lens-indicator~), which lists them on hover and
+  runs one on click; ~eglot-trx-code-lens-indicator~ chooses the margin
+  (~left-margin~, ~right-margin~ or nil). Set these options with Customize or
+  ~setopt~ to update existing buffers.
 
-  Lenses are updated after each change Eglot sends the server, and resolved
-  when the server sends them without a command. Click a lens (or a margin
-  marker), or use ~eglot-trx-code-lens-execute~, to run a lens that applies at
-  point. Running a lens runs its command with ~eglot-execute~; commands the
-  server expects the client to implement need an extension that handles them,
-  such as ~rust-analyzer/code-lens~.
-- *diagnostic-refresh*: servers that send diagnostics on request (pull
-  diagnostics) ask the client to request them again when they become out of
-  date, for instance rust-analyzer once it has indexed the project. Eglot
-  ignores these requests; with this extension the diagnostics of open buffers
-  are requested again, and those of unopened files too if
-  ~workspace-diagnostics~ is in use.
+  Unresolved lenses are resolved, and running one (click it, or
+  ~eglot-trx-code-lens-execute~) uses ~eglot-execute~. Commands the server
+  expects the client to implement need a server extension, such as
+  ~rust-analyzer/code-lens~.
 
 * Documentation view
 
-A buffer showing the documentation of the symbol at point, gathered from
-several sources, each in its own section:
+=C-c e t v= (~eglot-trx-docview-toggle~) shows a buffer documenting the symbol
+at point, with a section per source:
 
-| Source      | Where it comes from                                                                        |
-|-------------+--------------------------------------------------------------------------------------------|
-| ~lsp-hover~ | The language server's hover                                                                |
-| ~devdocs~   | Documents installed with the [[https://github.com/astoff/devdocs.el][devdocs]] package (~M-x devdocs-install~), offline   |
-| ~docs-rs~   | Rust: the item's rustdoc page on docs.rs or doc.rust-lang.org, or its local copy (rust-analyzer) |
-| ~pypi~      | Python: the PyPI page of the installed package that defines the symbol                     |
-| ~npm~       | JavaScript/TypeScript: the package defining the symbol, from node_modules or the npm registry |
-| ~mdn~       | JavaScript/TypeScript: the MDN page of a built-in (=Array.prototype.map=) or Web API       |
-| ~nodejs~    | JavaScript/TypeScript: the nodejs.org documentation of a Node.js API (=fs.readFileSync=)  |
+| Source      | Order | Default in         | Shows                                                                                     |
+|-------------+-------+--------------------+-------------------------------------------------------------------------------------------|
+| ~lsp-hover~ |    10 | all modes          | The language server's hover                                                               |
+| ~docs-rs~   |    20 | Rust               | The item's rustdoc page (docs.rs, doc.rust-lang.org, or local)                            |
+| ~javadoc~   |    20 | Java               | The class's or member's Javadoc                                                           |
+| ~mdn~       |    24 | JavaScript/TS      | The MDN page of a built-in (=Array.prototype.map=) or Web API                             |
+| ~nodejs~    |    26 | JavaScript/TS      | The nodejs.org documentation of a Node.js API (=fs.readFileSync=)                         |
+| ~devdocs~   |    30 | all modes          | Documents installed with [[https://github.com/astoff/devdocs.el][devdocs]] (~M-x devdocs-install~), offline                     |
+| ~pypi~      |    40 | Python             | The PyPI page of the installed package defining the symbol                                |
+| ~npm~       |    40 | JavaScript/TS      | The package defining the symbol, from =node_modules= or the npm registry                  |
 
-=C-c e t v= (~eglot-trx-docview-toggle~) shows and hides the view. While it is
-shown it follows point: moving to another symbol updates it, moving within a
-symbol or off symbols doesn't. Each section is fetched asynchronously, after
-point has rested for a moment, and updates independently; until it does, the
-previous documentation stays, dimmed if the new one is late. Fetched pages are
-cached (see /Caching/ below).
+~eglot-trx-docview-sources-alist~ maps major modes to sources (JavaScript/TS
+means ~js-mode~, ~js-ts-mode~, ~typescript-ts-mode~ and ~tsx-ts-mode~).
+Sections are ordered by each source's ~:order~, so the language's reference
+follows the hover and long package pages come last.
 
-The ~docview~ extension turns on ~eglot-trx-docview-mode~ in Eglot buffers, so
-the view follows point there; the toggle command also works in any other
-buffer, with the sources that need no server.
+The view follows point from symbol to symbol. Sections are fetched
+asynchronously once point rests, and each updates independently; until then
+the previous documentation stays, dimmed if the new one is late. The ~docview~
+extension turns on ~eglot-trx-docview-mode~ in Eglot buffers; elsewhere the
+toggle works with the sources that need no server.
 
-*Display.* ~eglot-trx-docview-display~ is ~side-window~ (the default; see
-~eglot-trx-docview-display-buffer-action~) or ~posframe~, which needs the
-[[https://github.com/tumashu/posframe][posframe]] package and a graphical frame. The posframe appears at point,
-showing only while point is on a documented symbol, or, if
-~eglot-trx-docview-posframe-poshandler~ is set (e.g. to
-~posframe-poshandler-frame-top-right-corner~), at a fixed place. Its size is
-bounded by ~eglot-trx-docview-posframe-max-width~ and ~-max-height~.
+*Display.* ~eglot-trx-docview-display~ is ~side-window~ (default; see
+~eglot-trx-docview-display-buffer-action~) or ~posframe~ (needs [[https://github.com/tumashu/posframe][posframe]] and a
+graphical frame). The posframe shows at point while point is on a documented
+symbol, or at a fixed place if ~eglot-trx-docview-posframe-poshandler~ is set
+(e.g. ~posframe-poshandler-frame-top-right-corner~); its size is bounded by
+~eglot-trx-docview-posframe-max-width~ and ~-max-height~.
 
-*Pinning.* =C-c e t V= (~eglot-trx-docview-pin~) pins the view: it keeps
-showing that symbol, still updated when the buffer is edited, in a side window
-of its own; the next toggle shows a new view following point. A pinned posframe
-is moved to a window. In a view:
+*Pinning.* =C-c e t V= (~eglot-trx-docview-pin~) pins the view to its symbol
+(still updated on edits) in a side window of its own; the next toggle opens a
+new following view. In a view:
 
-| Key   | Command                                                      |
-|-------+--------------------------------------------------------------|
-| =p=   | Pin the following view, or make a pinned view follow point   |
-| =P=   | Open another pinned view, at this view's symbol              |
-| =u=   | Make this pinned view follow point (closes it if one does)   |
-| =g=   | Fetch and render everything again                            |
-| =RET= | Go to the view's symbol                                      |
-| =TAB= | Next link                                                    |
+| Key   | Command                                                    |
+|-------+------------------------------------------------------------|
+| =p=   | Pin the following view, or make a pinned view follow point |
+| =P=   | Open another pinned view, at this view's symbol            |
+| =u=   | Make this pinned view follow point (closes it if one does) |
+| =g=   | Fetch and render everything again                          |
+| =RET= | Go to the view's symbol                                    |
+| =TAB= | Next link                                                  |
 
-*Sources per mode.* ~eglot-trx-docview-sources-alist~ maps major modes to
-sources. By default Rust buffers show ~lsp-hover~, ~docs-rs~ and ~devdocs~,
-Python buffers ~lsp-hover~, ~devdocs~ and ~pypi~, Java buffers ~lsp-hover~,
-~javadoc~ and ~devdocs~, JavaScript and TypeScript buffers (~js-mode~,
-~js-ts-mode~, ~typescript-ts-mode~, ~tsx-ts-mode~) ~lsp-hover~, ~mdn~, ~nodejs~,
-~devdocs~ and ~npm~, and other buffers ~lsp-hover~ and ~devdocs~. The order of
-the list does not matter: sections are ordered by each source's ~:order~
-(lower first), which is 10 for hover, 20 for Rust documentation or Javadoc, 24
-for MDN, 26 for Node.js, 30 for DevDocs and 40 for PyPI and npm. So the
-language's own reference comes right after the hover, and the package's page,
-often long, last.
+** Finding the symbol
 
-Notes:
+The sources share a /subject/, resolved once per symbol from its name, the
+server's hover and definition, and language-specific information:
 
-- *Which symbol*: the view resolves a /subject/ for the symbol once,
-  asynchronously, and the sources share it: the symbol's name, the server's
-  hover and definition, and whatever language backends add. With
-  rust-analyzer, the item's documentation URLs (=experimental/externalDocs=)
-  give its crate and qualified names (=std::collections::HashMap::new=,
-  =HashMap::new=). In Python buffers, the dotted expression at point
-  (=os.path.join=), with import aliases resolved (=np.array= after =import
-  numpy as np=), and the module of the definition; if the definition is under
-  =site-packages=, the package's distribution and version are read from its
-  =dist-info= directory. With jdtls, the definition's =jdt://= URI gives the
-  class, its jar, Maven coordinates and the javadoc location jdtls computed;
-  the hover's signature gives the member and its parameter types, and names
-  such as =String.toUpperCase= for DevDocs (=openjdk~25=). With clangd, the
-  symbol's qualified names (=std::vector::push_back=, from clangd's
-  =textDocument/symbolInfo=), which is how DevDocs's C++ document (=cpp=, from
-  cppreference) names its entries; =push_back= alone is ambiguous there. In
-  JavaScript and TypeScript buffers, with any server, the dotted expression at point, with the
-  bindings of imports and requires resolved (=import * as fs from "node:fs"=,
-  =import { join as j } from "path"=, default imports, =const x =
-  require("y")=), gives =fs.readFileSync= or =path.join=; then the definition:
-  - in =node_modules=, it gives the package (=@org/pkg= for scoped ones), its
-    version and directory, from its =package.json=. A declaration of
-    =@types/foo= is attributed to =foo=: with TypeScript 7's server, through
-    the JavaScript source it finds (=custom/textDocument/sourceDefinition=,
-    as ~typescript/source-definition~ does), otherwise by name;
-  - in TypeScript's lib files (=lib.es5.d.ts=, =lib.dom.d.ts=...), it is a
-    built-in, named from its declaration: =Array.prototype.map=,
-    =Promise.resolve=, =Math.max=, =Document.querySelector= (members of DOM
-    mixins such as =ParentNode= get the type of the object they are accessed
-    on, when it is a global such as =document=);
-  - in =@types/node=, or for an import of a built-in module (=node:fs=,
-    =path=), it is a Node.js API; =@types/node='s version gives the Node.js
-    version.
-- *devdocs*: the documents searched are those of ~devdocs-current-docs~ if it
-  is set, else the installed ones matching ~eglot-trx-docview-devdocs-alist~
-  for the mode (=python~3.14= for Python, newest version first). The view
-  reads the documents in ~devdocs-data-dir~ directly, so devdocs.el is only
-  needed to install them. Qualified names match entries ending with them;
-  an unqualified name only an entry that is the only one ending with it. Only
+- *Rust* (rust-analyzer): the item's documentation URLs
+  (=experimental/externalDocs=) give its crate and qualified names
+  (=std::collections::HashMap::new=).
+- *Python*: the dotted expression at point (=os.path.join=), with import
+  aliases resolved (=np.array=), and the definition's module; under
+  =site-packages=, the distribution and version from its =dist-info=.
+- *Java* (jdtls): the definition's =jdt://= URI gives the class, its jar,
+  Maven coordinates and javadoc location; the hover gives the member and its
+  parameter types, and names for DevDocs (=String.toUpperCase=).
+- *C/C++* (clangd): qualified names from =textDocument/symbolInfo=
+  (=std::vector::push_back=), as DevDocs's =cpp= document names entries.
+- *JavaScript/TypeScript* (any server): the dotted expression at point, with
+  imports and requires resolved (=fs.readFileSync=, =path.join=), then the
+  definition:
+  - in =node_modules=: the package (=@org/pkg= for scoped ones), version and
+    directory, from its =package.json=. =@types/foo= is attributed to =foo=,
+    through its JavaScript source with TypeScript 7's server (see
+    ~typescript/source-definition~), otherwise by name;
+  - in TypeScript's lib files: a built-in, named from its declaration
+    (=Array.prototype.map=, =Document.querySelector=; members of DOM mixins
+    such as =ParentNode= get the type of the global they are accessed on);
+  - in =@types/node=, or an import of a built-in module (=node:fs=): a
+    Node.js API, whose version is =@types/node='s.
+
+** Sources
+
+- *devdocs*: searches ~devdocs-current-docs~ if set, else the installed
+  documents matching ~eglot-trx-docview-devdocs-alist~ for the mode (e.g.
+  =python~3.14=, newest first). It reads ~devdocs-data-dir~ directly, so
+  devdocs.el is only needed to install documents. Qualified names match
+  entries ending with them; an unqualified name only a unique such entry. Only
   the part of the page about the symbol is shown.
-- *docs-rs*: with ~eglot-trx-docview-rust-prefer-local~ (the default), local
-  documentation is used when it exists: rustup installs the standard library's
-  (=rustup component add rust-docs=), and =cargo doc= your dependencies'.
-  Otherwise the page is fetched from the web.
-- *javadoc*: shows the Javadoc of the class, or of the member (overloads are
-  told apart by their parameter types), from pages of any javadoc version
-  since JDK 8. The page is read from, in order:
-  - local JDK documentation, in the directories of
-    ~eglot-trx-docview-java-jdk-docs~ (an unpacked JDK documentation
-    archive's =api= directory, or a distribution's package, such as
-    =/usr/share/javadoc/java-21-openjdk/api=);
-  - the dependency's =-javadoc.jar=, next to its jar in =~/.m2=, in the
-    Gradle cache or in ~eglot-trx-docview-java-javadoc-directory~ (pages are
-    extracted with ~eglot-trx-docview-java-unzip-program~);
-  - for the project's classes, its built documentation (=mvn javadoc:javadoc=,
-    =gradle javadoc=; see ~eglot-trx-docview-java-project-docs~);
-  - the web: =docs.oracle.com= for the JDK, [[https://javadoc.io][javadoc.io]]
-    for Maven artifacts (~eglot-trx-docview-java-web-url~).
+- *docs-rs*: prefers local documentation when it exists
+  (~eglot-trx-docview-rust-prefer-local~): =rustup component add rust-docs=
+  for the standard library, =cargo doc= for dependencies.
+- *javadoc*: shows the class or member (overloads told apart by parameter
+  types), from javadoc of any version since JDK 8, read from the first of:
+  - local JDK documentation in ~eglot-trx-docview-java-jdk-docs~ (an =api=
+    directory, e.g. =/usr/share/javadoc/java-21-openjdk/api=);
+  - the dependency's =-javadoc.jar= next to its jar in =~/.m2=, the Gradle
+    cache or ~eglot-trx-docview-java-javadoc-directory~ (extracted with
+    ~eglot-trx-docview-java-unzip-program~);
+  - the project's built documentation (~eglot-trx-docview-java-project-docs~);
+  - the web: =docs.oracle.com= or [[https://javadoc.io][javadoc.io]]
+    (~eglot-trx-docview-java-web-url~).
   =M-x eglot-trx-docview-java-download-javadoc= downloads the =-javadoc.jar= of
-  the dependency at point, so its documentation is available offline; with
-  =C-u=, those of all the dependencies of the Maven project. It runs Maven
-  (=mvn dependency:get=, =mvn dependency:resolve -Dclassifier=javadoc=), which
-  uses the mirrors and credentials of your =settings.xml=; without Maven, the
-  jar is downloaded from ~eglot-trx-docview-java-repository-url~ (Maven
-  Central) into ~eglot-trx-docview-java-javadoc-directory~.
-- *pypi*: shows the package's summary, links and description (its README; set
-  ~eglot-trx-docview-pypi-description~ to nil to leave it out). Nothing is
-  shown for the standard library or project files.
-- *npm*: shows the package's description, links (npm, homepage, repository)
-  and license, and its README (set ~eglot-trx-docview-npm-readme~ to nil to
-  leave it out). It reads them from the package's =package.json= and README in
-  =node_modules=, offline; only a package that is not installed (say, one only
-  =@types= describes) is fetched from the registry
-  (=https://registry.npmjs.org/NAME/VERSION=), without its README, which the
-  registry only serves within the whole package document, megabytes for
-  popular packages.
-- *mdn*: shows the MDN page of a built-in or Web API, up to its examples
-  (~eglot-trx-docview-mdn-examples~ includes them), in
-  ~eglot-trx-docview-mdn-locale~. The page is read as JSON (its =index.json=);
-  if it is not where the name says, MDN's search is asked for it.
-- *nodejs*: shows the documentation of a Node.js API from nodejs.org's JSON
-  documentation (=fs.json=...), for the version of =@types/node= if there is
-  one, else the current one.
+  the dependency at point (=C-u=: of all the Maven project's dependencies),
+  with Maven if available (using your =settings.xml=), else from
+  ~eglot-trx-docview-java-repository-url~ into
+  ~eglot-trx-docview-java-javadoc-directory~.
+- *pypi*: the package's summary, links and README
+  (~eglot-trx-docview-pypi-description~). Nothing for the standard library or
+  project files.
+- *npm*: the package's description, links, license and README
+  (~eglot-trx-docview-npm-readme~), read offline from =node_modules=. Packages
+  that aren't installed are fetched from the registry, without README (the
+  registry only serves it inside the whole, often huge, package document).
+- *mdn*: the page up to its examples (~eglot-trx-docview-mdn-examples~), in
+  ~eglot-trx-docview-mdn-locale~, read as JSON, falling back to MDN's search.
+- *nodejs*: from nodejs.org's JSON documentation, for =@types/node='s version
+  or else the current one.
 - *mdn*, *nodejs* and *devdocs*: DevDocs' =javascript=, =dom= and =node=
-  documents are made of the same pages, offline. When the ~devdocs~ section
-  documents the symbol, ~mdn~ and ~nodejs~ stay empty; set
-  ~eglot-trx-docview-javascript-prefer-devdocs~ to nil to show them anyway.
-- *Caching*: fetched pages are kept for ~eglot-trx-docview-cache-ttl~ seconds
-  (an hour), and failed fetches (a package not on PyPI, no network) are not
-  retried for ~eglot-trx-docview-failure-ttl~ seconds (an hour too); =M-x
-  eglot-trx-docview-clear-cache= forgets both. The cache is an SQLite database,
-  ~eglot-trx-docview-cache-file~, if Emacs has SQLite support, so it persists
-  across sessions and is shared by concurrent Emacs processes; otherwise it is
-  in memory. ~eglot-trx-docview-cache-backend~ chooses explicitly. Cached
-  pages are used even when the network is off. Several requests for a page
-  being fetched share the fetch, which is aborted only if all of them are
-  cancelled. Local files are read directly, never cached.
-- *Network*: set ~eglot-trx-docview-network~ to nil to never fetch anything;
-  ~docs-rs~ and ~javadoc~ then only use local documentation, ~npm~ only
-  installed packages, and ~pypi~, ~mdn~ and ~nodejs~ show nothing (but what
-  is cached).
-- *Writing sources*: ~eglot-trx-docview-define-source~ defines a source by a
-  request function, which gets the subject and a callback and returns a
-  canceller, and a render function. ~eglot-trx-docview-subject-functions~ lets
-  a backend add to the subject. ~eglot-trx-docview-fetch~,
-  ~eglot-trx-docview-render-html~ and ~eglot-trx-docview-anchor-block~ help
-  with fetching and rendering web documentation. =eglot-trx-cache.el=
-  provides the caches: ~eglot-trx-cache-create~ returns an in-memory or SQLite
-  cache, used with ~eglot-trx-cache-get~, ~-put~ (with a time to live),
-  ~-remove~, ~-purge~ and ~-clear~.
+  documents contain the same pages, so ~mdn~ and ~nodejs~ stay empty when
+  ~devdocs~ has the symbol, unless ~eglot-trx-docview-javascript-prefer-devdocs~
+  is nil.
+
+** Caching and network
+
+Fetched pages are cached for ~eglot-trx-docview-cache-ttl~ seconds, and failed
+fetches aren't retried for ~eglot-trx-docview-failure-ttl~ (both an hour);
+=M-x eglot-trx-docview-clear-cache= forgets both. With SQLite support the cache
+is ~eglot-trx-docview-cache-file~, persistent and shared between Emacs
+processes; otherwise it is in memory (~eglot-trx-docview-cache-backend~
+chooses explicitly). Concurrent requests for a page share one fetch. Local
+files are never cached.
+
+Set ~eglot-trx-docview-network~ to nil to never fetch: ~docs-rs~ and ~javadoc~
+then use only local documentation, ~npm~ only installed packages, and ~pypi~,
+~mdn~ and ~nodejs~ only the cache.
+
+** Writing sources
+
+~eglot-trx-docview-define-source~ defines a source by a request function
+(taking the subject and a callback, returning a canceller) and a render
+function. ~eglot-trx-docview-subject-functions~ lets a backend add to the
+subject. ~eglot-trx-docview-fetch~, ~eglot-trx-docview-render-html~ and
+~eglot-trx-docview-anchor-block~ help with web documentation, and
+=eglot-trx-cache.el= provides in-memory or SQLite caches
+(~eglot-trx-cache-create~, ~-get~, ~-put~, ~-remove~, ~-purge~, ~-clear~).
 
 * Language-specific extensions
 
 Their names are prefixed with the server name, and they are defined in
-=eglot-trx-SERVER.el=, which is loaded on demand.
+=eglot-trx-SERVER.el=, which is loaded on demand. Extensions exist for ty,
+zuban, rust-analyzer, jdtls, the TypeScript 7 server and clangd; see
+[[file:docs/LanguageServers.org][docs/LanguageServers.org]] for what each provides and how to set it up.
 
-** ty
+* Writing extensions and development
 
-| Extension            | Effect                                                                                             |
-|----------------------+----------------------------------------------------------------------------------------------------|
-| ~ty/semantic-tokens~ | Fontifies ty's non-standard token types: =self=, =cls=, built-in constants and escape sequences. |
-| ~ty/workspace-diagnostics~ | Starts ty with =diagnosticMode= set to ="workspace"=, as ~workspace-diagnostics~ needs.             |
-| ~ty/debug-info~      | ~eglot-trx-ty-debug-info~ shows ty's settings, workspaces and open files.                          |
-
-The faces are ~eglot-trx-ty-self-parameter~, ~eglot-trx-ty-cls-parameter~,
-~eglot-trx-ty-builtin-constant~ and ~eglot-trx-ty-escape-sequence~.
-
-By default ty only checks open files, and it never answers workspace
-diagnostic requests. Enable ~ty/workspace-diagnostics~ together with
-~workspace-diagnostics~: it sends ~(:diagnosticMode "workspace")~ in ty's
-=initializationOptions= when the server starts, so restart a running server
-(=M-x eglot-reconnect=) for it to take effect. A =:diagnosticMode= you set
-yourself in =:initializationOptions= in ~eglot-server-programs~ takes
-precedence. ty is recognized by its command line, so wrappers like =uvx ty
-server= work too.
-
-** zuban
-
-| Extension                     | Effect                                                                                                   |
-|-------------------------------+----------------------------------------------------------------------------------------------------------|
-| ~zuban/workspace-diagnostics~ | Starts zuban with =diagnosticMode= set to ="workspace"=, as ~workspace-diagnostics~ needs.               |
-| ~zuban/status~                | ~eglot-trx-zuban-status~ shows zuban's version, its mode (=default= or =mypy=), whether type checking is enabled, and why errors in the current file are ignored, if they are. |
-
-~zuban/workspace-diagnostics~ works like ~ty/workspace-diagnostics~: zuban only
-offers workspace diagnostics when started in workspace mode, so enable it
-together with ~workspace-diagnostics~ and restart a running server. zuban
-reads its settings only at startup, so this applies to anything else you put
-in its =:initializationOptions= (=typeCheckingMode=, =pythonExecutable=, ...)
-too.
-
-zuban asks for diagnostics to be pulled again after files change, so
-~diagnostic-refresh~ is worth enabling: without it, errors shown in one file
-are not updated when a file it imports changes.
-
-#+begin_src emacs-lisp
-(eglot-trx-enable 'python-base-mode
-  'folding 'selection-range 'workspace-diagnostics 'diagnostic-refresh
-  'zuban/workspace-diagnostics 'zuban/status)
-#+end_src
-
-** rust-analyzer
-
-| Extension                       | Effect                                                                                                 |
-|---------------------------------+--------------------------------------------------------------------------------------------------------|
-| ~rust-analyzer/semantic-tokens~ | Fontifies rust-analyzer's non-standard tokens: lifetimes, =self=, primitive types, attributes, escapes, =mut=, =unsafe=... |
-| ~rust-analyzer/commands~        | Expand macro, open docs, visit =Cargo.toml=, parent and child modules, reload the workspace.            |
-| ~rust-analyzer/debug~           | Shows rust-analyzer's syntax tree, HIR, MIR, item tree, crate graph and status.                         |
-| ~rust-analyzer/runnables~       | ~eglot-trx-rust-analyzer-run~ runs the test, binary or check at point with ~compile~.                   |
-| ~rust-analyzer/code-lens~       | "Run Test(s)" and "N implementations" lenses, and the client commands they run (use with ~code-lens~). |
-| ~rust-analyzer/server-status~   | Shows in the mode line when rust-analyzer is busy (=ra:busy=) or unhealthy (=ra:warning=, =ra:error=). |
-
-The commands are in ~eglot-trx-rust-analyzer-command-map~:
-
-| Key | Command                                        |                                                    |
-|-----+------------------------------------------------+----------------------------------------------------|
-| =m= | ~eglot-trx-rust-analyzer-expand-macro~         | Recursive expansion of the macro call at point     |
-| =d= | ~eglot-trx-rust-analyzer-open-docs~            | Docs of the item at point (=C-u=: on the web)      |
-| =c= | ~eglot-trx-rust-analyzer-open-cargo-toml~      | Visit the crate's =Cargo.toml=                     |
-| =p= | ~eglot-trx-rust-analyzer-parent-module~        | Where the current module is declared               |
-| =C= | ~eglot-trx-rust-analyzer-child-modules~        | Declarations of the current module's children      |
-| =r= | ~eglot-trx-rust-analyzer-run~                  | Run a test, binary or check offered at point        |
-| =R= | ~eglot-trx-rust-analyzer-rerun~                | Run it again                                       |
-| =w= | ~eglot-trx-rust-analyzer-reload-workspace~     | Reload after changing =Cargo.toml=                 |
-| =P= | ~eglot-trx-rust-analyzer-rebuild-proc-macros~  | Rebuild build scripts and procedural macros        |
-| =h= | ~eglot-trx-rust-analyzer-health~               | rust-analyzer's last reported health               |
-| =s= | ~eglot-trx-rust-analyzer-view-syntax-tree~     | Syntax tree; each node is a button to its source   |
-| =H= | ~eglot-trx-rust-analyzer-view-hir~             | HIR of the function at point                       |
-| =M= | ~eglot-trx-rust-analyzer-view-mir~             | MIR of the function at point                       |
-| =I= | ~eglot-trx-rust-analyzer-interpret-function~   | Run the function at point in the MIR interpreter   |
-| =i= | ~eglot-trx-rust-analyzer-view-item-tree~       | Item tree of the file                              |
-| =g= | ~eglot-trx-rust-analyzer-view-crate-graph~     | Crate graph in dot format (=C-u=: with dependencies) |
-| =S= | ~eglot-trx-rust-analyzer-status~               | rust-analyzer's own status report                  |
-
-Notes:
-- The faces are in the customization group ~eglot-trx-rust-analyzer~. Eglot
-  uses one face per token name, so a name shared with another server's
-  extension (e.g. =escapeSequence=, also used by ty) gets the face of the
-  extension set up first.
-- ~eglot-trx-rust-analyzer-open-docs~ prefers local documentation (from rustup
-  or =cargo doc=) when it exists; see
-  ~eglot-trx-rust-analyzer-prefer-local-docs~.
-- Runnables run in rust-analyzer's chosen directory and environment, so
-  =g= in the compilation buffer runs them again too.
-- rust-analyzer only sends lenses whose commands the client says it
-  implements. ~rust-analyzer/code-lens~ implements =rust-analyzer.runSingle=
-  (run with ~compile~, like ~eglot-trx-rust-analyzer-run~),
-  =rust-analyzer.showReferences= and =rust-analyzer.gotoLocation= (jump, or
-  list with xref). It doesn't implement =rust-analyzer.debugSingle=, so there
-  are no Debug lenses.
-- ~rust-analyzer/code-lens~, ~rust-analyzer/server-status~ and the local
-  documentation of ~rust-analyzer/commands~ need client capabilities that are only sent when
-  the server starts: restart a running server (=M-x eglot-reconnect=). Set
-  ~eglot-trx-rust-analyzer-show-busy~ to nil to only see problems.
-- rust-analyzer is recognized by its command line, so =rustup run stable
-  rust-analyzer= works too.
-
-** jdtls
-
-For the Eclipse JDT language server.
-
-| Extension               | Effect                                                                                                         |
-|-------------------------+----------------------------------------------------------------------------------------------------------------|
-| ~jdtls/semantic-tokens~ | Fontifies jdtls's non-standard tokens: records, record components, annotation members; modifiers such as =private= or =constructor= get faces you can customize. |
-| ~jdtls/class-files~     | Visits classes of the JDK and of jars (=jdt://= URIs) in read-only buffers that jdtls manages, so you can keep navigating from there. |
-| ~jdtls/code-lens~       | "N references" and "N implementations" lenses, and the client commands they run (use with ~code-lens~).       |
-| ~jdtls/prompts~         | The code actions jdtls only offers to clients that can prompt (see below).                                     |
-| ~jdtls/status~          | Shows in the mode line while jdtls starts (=jdtls:45%=) or when it has a problem (=jdtls:error=, =jdtls:warning=). |
-| ~jdtls/commands~        | Build the workspace, reload the build configuration, copy the classpath, go to the super implementation, project info. |
-| ~jdtls/format-settings~ | Tells jdtls the buffer's indentation, so code it generates is indented like the rest of the file.             |
-
-~jdtls/prompts~ adds these code actions, asking with the minibuffer:
-- Generate constructors, =hashCode()= and =equals()=, =toString()=, delegate
-  methods; override or implement methods; choose the fields to generate
-  getters and setters for.
-- Organize imports asks which class is meant when a name is ambiguous
-  (=java.util.List= or =java.awt.List=).
-- Extract method, variable, constant or field, then rename the new name;
-  with nothing selected, choose among the expressions around point.
-  Assign to a variable or field, invert a boolean variable, convert an
-  anonymous class to a nested one.
-- Extract an interface; move a class to another package, or a member or
-  type to another class.
-
-When choosing several items, separate them with =;= (so that signatures
-can contain commas); =*= chooses all, and an empty answer the preselected
-items.
-
-The commands are in ~eglot-trx-jdtls-command-map~:
-
-| Key | Command                                 |                                                            |
-|-----+-----------------------------------------+------------------------------------------------------------|
-| =b= | ~eglot-trx-jdtls-build-workspace~       | Build incrementally (=C-u=: rebuild everything)            |
-| =r= | ~eglot-trx-jdtls-reload-project~        | Reload =pom.xml= or =build.gradle= (=C-u=: all projects)   |
-| =c= | ~eglot-trx-jdtls-copy-classpath~        | Copy the runtime classpath (=C-u=: the test classpath)     |
-| =s= | ~eglot-trx-jdtls-super-implementation~  | Go to the method that the method at point overrides        |
-| =i= | ~eglot-trx-jdtls-project-info~          | Projects, source paths, classpath and JDKs jdtls knows of  |
-
-The project commands also work from buffers that Eglot does not manage,
-such as =pom.xml=, using the jdtls server of the buffer's project.
-
-~eglot-trx-jdtls-contact~ builds the command that starts jdtls. It adds a
-Lombok agent (~eglot-trx-jdtls-lombok~: by default the newest Lombok in
-=~/.m2= or =~/.gradle=), the JVM arguments in ~eglot-trx-jdtls-jvm-args~,
-and passes the jars of ~eglot-trx-jdtls-bundles~ that exist (missing ones
-are reported) along with ~eglot-trx-jdtls-initialization-options~:
-
-#+begin_src emacs-lisp
-(setq eglot-trx-jdtls-jvm-args '("-XX:+UseZGC")
-      eglot-trx-jdtls-bundles
-      '("~/.emacs.d/java-debug/com.microsoft.java.debug.plugin-*.jar")
-      eglot-trx-jdtls-initialization-options
-      '(:settings (:java (:contentProvider (:preferred "fernflower")))))
-(add-to-list 'eglot-server-programs
-             '((java-mode java-ts-mode) . eglot-trx-jdtls-contact))
-(eglot-trx-enable '(java-mode java-ts-mode)
-  'folding 'selection-range 'will-rename 'code-lens
-  'jdtls/semantic-tokens 'jdtls/class-files 'jdtls/code-lens
-  'jdtls/prompts 'jdtls/status 'jdtls/commands 'jdtls/format-settings)
-#+end_src
-
-Notes:
-- ~jdtls/class-files~, ~jdtls/code-lens~ and ~jdtls/prompts~ send
-  initialization options, so restart a running server (=M-x
-  eglot-reconnect=). They are merged with your own options, which win.
-- Class files are shown from a private temporary directory; nothing is
-  written there, the source is fetched from jdtls when the file is visited,
-  and =g= (~revert-buffer~) fetches it again. Whether you see the real
-  source or decompiled code depends on jdtls finding a source jar, and on
-  its =java.contentProvider.preferred= setting. Remove any =jdt://= handler
-  of your own from ~file-name-handler-alist~.
-- The lenses are configured with ~eglot-trx-jdtls-references-code-lens~ and
-  ~eglot-trx-jdtls-implementations-code-lens~. They are sent as
-  initialization options; settings in ~eglot-workspace-configuration~ are
-  applied on top of them, and a =:referencesCodeLens= or
-  =:implementationCodeLens= set there overrides them.
-- jdtls asks for the indentation of a file with =java.format.tabSize= and
-  =java.format.insertSpaces=; ~jdtls/format-settings~ answers from the
-  buffer's indentation offset (~java-ts-mode-indent-offset~ or
-  ~c-basic-offset~, see ~eglot-trx-formatting-options~) and
-  ~indent-tabs-mode~. Values you set in ~eglot-workspace-configuration~ win,
-  whether as a =:java.format.tabSize= key or nested as =(:java (:format
-  (:tabSize 4)))=.
-- Eglot handles jdtls's long-standing quirks itself now: you do not need to
-  handle =java.apply.workspaceEdit= (jdtls no longer sends it) or define a
-  method of the obsolete ~eglot-execute-command~.
-- jdtls is recognized by its name once started, and before that by its
-  command line (the =jdtls= launcher, or =java= with the Equinox launcher jar).
-
-** typescript
-
-For the native language server of TypeScript 7 (=tsc --lsp --stdio=, called
-=tsgo= in the previews), for TypeScript and JavaScript. It calls itself
-=typescript=. Not for typescript-language-server or vtsls, which wrap the older
-JavaScript TypeScript.
-
-| Extension                      | Effect                                                                                                    |
-|--------------------------------+-----------------------------------------------------------------------------------------------------------|
-| ~typescript/source-actions~    | Organize imports, sort imports, remove unused imports, fix all; optionally before saving.                |
-| ~typescript/source-definition~ | ~eglot-trx-typescript-find-source-definition~ goes to a library's JavaScript source, not its =.d.ts=.     |
-| ~typescript/project-info~      | ~eglot-trx-typescript-visit-tsconfig~ visits the =tsconfig.json= (or =jsconfig.json=) the file belongs to. |
-| ~typescript/code-lens~         | "N references" and "N implementations" lenses, and the client command they run (use with ~code-lens~).   |
-| ~typescript/inlay-hints~       | Turns on the server's inlay hints, which are all off by default (Eglot shows them).                      |
-| ~typescript/format-settings~   | Tells the server the buffer's indentation, for formatting and for the code that code actions write.      |
-| ~typescript/auto-close-tags~   | Typing the =>= of a JSX opening tag inserts its closing tag.                                              |
-| ~typescript/semantic-tokens~   | Adds the server's =local= token modifier (face ~eglot-trx-typescript-local~, empty until you customize it). |
-
-The commands are in ~eglot-trx-typescript-command-map~:
-
-| Key | Command                                       |                                                       |
-|-----+-----------------------------------------------+-------------------------------------------------------|
-| =o= | ~eglot-trx-typescript-organize-imports~       | Remove unused imports and sort the rest               |
-| =s= | ~eglot-trx-typescript-sort-imports~           | Sort the imports                                      |
-| =u= | ~eglot-trx-typescript-remove-unused-imports~  | Remove the unused imports                             |
-| =f= | ~eglot-trx-typescript-fix-all~                | Add missing imports, implement interfaces...          |
-| =d= | ~eglot-trx-typescript-find-source-definition~ | Go to the JavaScript source of the definition at point |
-| =c= | ~eglot-trx-typescript-visit-tsconfig~         | Visit the file's =tsconfig.json= (=C-u=: show its name) |
-
-#+begin_src emacs-lisp
-(add-to-list 'eglot-server-programs
-             '(((js-mode :language-id "javascript")
-                (js-ts-mode :language-id "javascript")
-                (tsx-ts-mode :language-id "typescriptreact")
-                (typescript-ts-mode :language-id "typescript"))
-               . ("tsc" "--lsp" "--stdio")))
-(eglot-trx-enable '(typescript-ts-base-mode js-base-mode)
-  'folding 'selection-range 'will-rename 'diagnostic-refresh 'code-lens
-  'typescript/source-actions 'typescript/source-definition
-  'typescript/project-info 'typescript/code-lens 'typescript/inlay-hints
-  'typescript/format-settings 'typescript/auto-close-tags)
-(setopt eglot-trx-typescript-source-actions-on-save '(organize-imports))
-#+end_src
-
-~typescript-ts-base-mode~ covers ~typescript-ts-mode~ and ~tsx-ts-mode~, and
-~js-base-mode~ covers ~js-mode~ (and ~js-jsx-mode~) and ~js-ts-mode~. The
-=:language-id= entries matter: Eglot would otherwise derive them from the
-mode names, sending =tsx= and =js=.
-
-Notes:
-- The source actions are only offered when asked for by kind, so
-  =M-x eglot-code-actions= never lists them. Eglot's own
-  ~eglot-code-action-organize-imports~ works too; the others have no Eglot
-  command. ~eglot-trx-typescript-source-actions-on-save~ lists the actions to
-  apply before saving (among ~organize-imports~, ~sort-imports~,
-  ~remove-unused-imports~ and ~fix-all~), in order; their edits are applied
-  without confirmation.
-- ~typescript/code-lens~ tells the server which command its lenses should run
-  (=codeLensShowLocationsCommandName=, an initialization option), so restart a
-  running server (=M-x eglot-reconnect=). Which declarations get lenses is set
-  by ~eglot-trx-typescript-references-code-lens~ (exported declarations, or
-  all functions too) and ~eglot-trx-typescript-implementations-code-lens~
-  (interfaces and abstract members, optionally the methods of interfaces or
-  classes). They are sent as workspace configuration, under
-  =:js/ts (:referencesCodeLens ... :implementationsCodeLens ...)=; values in
-  ~eglot-workspace-configuration~ win.
-- ~eglot-trx-typescript-inlay-hints~ chooses the hints: parameter names (or
-  only at literal arguments), types of untyped parameters, variables and
-  properties, return types and enum values. They are sent as workspace
-  configuration under =:js/ts (:inlayHints ...)=, where your own settings win.
-  Setting these options with Customize or ~setopt~ sends the configuration to
-  running servers.
-- Eglot sends ~tab-width~ as the indentation of formatting requests, and the
-  server indents by it: 8 columns in a ~typescript-ts-mode~ buffer indented by
-  2. ~typescript/format-settings~ sends the indentation step instead
-  (~typescript-ts-mode-indent-offset~ or ~js-indent-level~, see
-  ~eglot-trx-formatting-options~). It also sends it as the =editor= section
-  of the workspace configuration (=tabSize=, =insertSpaces=), which the
-  server uses for the code that quick fixes, fix all and completions write
-  (by default indented by 4). That setting is for the whole server, taken
-  from one of its buffers when the configuration is sent; an =:editor= of
-  your own in ~eglot-workspace-configuration~ wins.
-- ~typescript/auto-close-tags~ uses the server's =textDocument/_vs_onAutoInsert=,
-  so it knows JSX: =<div>= gets =</div>=, a fragment =<>= gets =</>=, but a
-  generic type argument or a comparison gets nothing. It is not used in
-  =.ts=, =.mts= and =.cts= files. Turn it off on the server side with
-  =:js/ts (:autoClosingTags :json-false)=.
-- The server reads the rest of its settings from the =js/ts=, =typescript=,
-  =javascript= and =editor= sections of the workspace configuration (the
-  names VS Code uses, e.g. =(:js/ts (:preferences (:quoteStyle "single")))=),
-  merged, with =js/ts= winning.
-- ~typescript/semantic-tokens~ needs the modifier advertised when the server
-  starts: restart a running server.
-- The server offers pull diagnostics, and asks for them to be pulled again
-  when they may have changed (=workspace/diagnostic/refresh=), so
-  ~diagnostic-refresh~ is worth enabling. It offers no workspace diagnostics.
-- It is recognized by its name once started, and before that by its command
-  line (=tsc= or =tsgo= with =--lsp=, so =npx tsc --lsp --stdio= works too).
-
-** clangd
-
-For [[https://clangd.llvm.org][clangd]], the language server of LLVM for C, C++ and Objective-C.
-
-| Extension                 | Effect                                                                                                      |
-|---------------------------+-------------------------------------------------------------------------------------------------------------|
-| ~clangd/semantic-tokens~  | Fontifies clangd's non-standard tokens: concepts and labels; arguments passed by non-const reference or pointer are underlined, virtual methods slanted. |
-| ~clangd/inactive-regions~ | Shades code the preprocessor skips (=#if 0=, =#ifdef= branches not taken), with the file's real compile flags. |
-| ~clangd/file-status~      | Shows in the mode line what clangd is doing with the file (=clangd:parsing includes=, =clangd:building AST=). |
-| ~clangd/commands~         | Switch between a source file and its header; the qualified name and USR of the symbol at point.            |
-| ~clangd/debug~            | Shows clang's AST of the code at point, and clangd's memory usage.                                           |
-
-The commands are in ~eglot-trx-clangd-command-map~:
-
-| Key | Command                                  |                                                                |
-|-----+------------------------------------------+----------------------------------------------------------------|
-| =o= | ~eglot-trx-clangd-switch-source-header~  | Visit the header of a source file, or the reverse (=C-u=: other window) |
-| =i= | ~eglot-trx-clangd-symbol-info~           | Qualified name and USR of the symbol at point (=C-u=: copy the name) |
-| =a= | ~eglot-trx-clangd-view-ast~              | AST of the region, or of the innermost node at point (=C-u=: clang's dump) |
-| =m= | ~eglot-trx-clangd-memory-usage~          | What clangd's memory is used for                               |
-
-#+begin_src emacs-lisp
-(eglot-trx-enable '(c-mode c++-mode c-ts-base-mode)
-  'folding 'selection-range 'diagnostic-docs 'docview
-  'clangd/semantic-tokens 'clangd/inactive-regions 'clangd/file-status
-  'clangd/commands 'clangd/debug)
-#+end_src
-
-~c-ts-base-mode~ covers ~c-ts-mode~ and ~c++-ts-mode~. Of the generic
-extensions, ~folding~, ~selection-range~, ~diagnostic-docs~ and ~docview~ apply
-to clangd: clang-tidy diagnostics link to the documentation of their check
-(configure clang-tidy in a =.clangd= file), and the documentation view finds
-C++ entries of DevDocs by their qualified names (see [[*Documentation view][Documentation view]]).
-clangd has no code lenses, workspace or pull diagnostics, or file rename
-operations, so the other generic extensions never activate.
-
-Notes:
-- ~clangd/inactive-regions~ and ~clangd/file-status~ need capabilities or
-  initialization options sent when the server starts: restart a running
-  server (=M-x eglot-reconnect=).
-- When told the client shows inactive regions, clangd stops sending semantic
-  tokens of type =comment= for them, so they are shaded by
-  ~eglot-trx-clangd-inactive-code~ only.
-- The faces are in the customization group ~eglot-trx-clangd~. Several
-  modifiers have empty faces by default, for you to customize: =deduced=
-  (types written =auto=), =dependentName=, =constructorOrDestructor=,
-  =userDefined= (overloaded operators) and the scopes =functionScope=,
-  =classScope=, =fileScope= and =globalScope= (to tell locals from globals,
-  say). The =bracket= type (angle brackets of templates) is left to the major
-  mode. Eglot uses one face per token name, so =label= gets the face of
-  whichever of ~clangd/semantic-tokens~ and ~rust-analyzer/semantic-tokens~
-  is set up first.
-- ~eglot-trx-clangd-memory-usage~ groups entries smaller than
-  ~eglot-trx-clangd-memory-threshold~ (1 MiB).
-- clangd is recognized by its name once started, and before that by its
-  command line (=clangd=, or =clangd-18= as some distributions install it).
-
-* Writing extensions
-
-#+begin_src emacs-lisp
-(eglot-trx-define-extension myserver/thing
-  "One-line description shown by `eglot-trx-status'."
-  :servers '("myserver")            ; serverInfo names; omit for any server
-  :server-p #'my-server-p           ; (lambda (server) BOOL), for servers
-                                    ; without serverInfo
-  :capability '(:someProvider)      ; capability path required to activate
-  :setup #'my-global-setup          ; once, when first enabled
-  :teardown #'my-global-teardown    ; when `eglot-trx-mode' is turned off
-  :enable #'my-buffer-enable        ; in each buffer where it activates
-  :disable #'my-buffer-disable      ; in each buffer where it deactivates
-  :init-options #'my-init-options   ; (lambda (server) PLIST) merged into
-                                    ; initializationOptions at startup
-  :client-capabilities #'my-caps    ; (lambda (server) PLIST) merged into
-                                    ; the client capabilities Eglot sends
-  :workspace-configuration #'my-conf) ; (lambda (server) PLIST) merged into
-                                    ; the workspace configuration
-#+end_src
-
-An extension with ~:servers~, ~:server-p~ or both works with a server that
-either matches; with neither, it works with any server. ~:server-p~ is for
-servers that send no =serverInfo= (typescript-language-server, for one), and
-typically calls ~eglot-trx-server-command-p~, e.g. ~(lambda (server)
-(eglot-trx-server-command-p server "typescript-language-server"))~.
-
-~:init-options~ and ~:client-capabilities~ functions run before the server has
-said who it is, so server-specific ones should check the server's identity
-with ~eglot-trx-server-command-p~. Extra arguments to it must also appear in
-the command line after the program, for programs that are a language server
-only with some option: ~(eglot-trx-server-command-p server "tsc" "--lsp")~.
-
-~:workspace-configuration~ is for settings that a server only reads with
-=workspace/configuration= or =workspace/didChangeConfiguration=, not from its
-initialization options. The function is called only for initialized servers
-the extension is enabled and usable for, and returns a plist in the format of
-~eglot-workspace-configuration~. It is merged recursively into the
-configuration Eglot sends (and shows with ~eglot-show-workspace-configuration~);
-the user's ~eglot-workspace-configuration~ wins, then earlier extensions'. This
-works by advising Eglot's internal ~eglot--workspace-configuration-plist~ while
-~eglot-trx-mode~ is on, since Eglot has no public hook for it.
-
-When a server asks for a configuration section with =workspace/configuration=,
-eglot-trx also resolves dotted sections such as =java.format.tabSize= as nested
-objects (=(:java (:format (:tabSize 4)))=), which Eglot does not. Values that
-must be computed (from the buffer of the item's scope, say) are answered by
-functions registered with ~eglot-trx-add-configuration-handler~:
-
-#+begin_src emacs-lisp
-(eglot-trx-add-configuration-handler 'myserver/thing
-  (lambda (server section path)       ; PATH is the scopeUri's file, or nil
-    (when (equal section "myserver.tabSize")
-      (when-let* ((buf (and path (find-buffer-visiting path))))
-        (plist-get (eglot-trx-formatting-options buf) :tabSize)))))
-#+end_src
-
-A handler is only asked for servers its extension is enabled and usable for,
-and only when the configuration (the user's and extensions') does not set the
-section, so it can be registered when the file is loaded. Return nil for no
-answer, and =:json-false= for false. ~eglot-trx-remove-configuration-handler~
-undoes it. ~eglot-trx-formatting-options~ returns LSP =FormattingOptions=
-(=:tabSize=, =:insertSpaces=) for a buffer, from its mode's indentation
-variable (see ~eglot-trx-indent-offset-variables~), ~c-basic-offset~ in CC Mode
-buffers, or ~tab-width~.
-
-Commands that a server expects the client to implement (in code lenses or code
-actions) are registered with ~eglot-trx-add-client-command~, from ~:setup~, and
-removed with ~eglot-trx-remove-client-command~; Eglot then runs them instead of
-sending =workspace/executeCommand=.
-
-To fontify non-standard semantic tokens, call ~eglot-trx-add-semtok~ from
-~:setup~ with alists of token names and faces, ~eglot-trx-remove-semtok~ from
-~:teardown~, and use ~eglot-trx-semtok-refontify~ as ~:enable~.
-
-A server-specific extension named =SERVER/NAME= should be defined in
-=eglot-trx-SERVER.el=, which ends with ~(provide 'eglot-trx-SERVER)~. Commands
-should call ~(eglot-trx-require-active 'NAME)~ first. Extensions that act on files
-rather than buffers can use ~eglot-trx-enabled-for-server-p~.
-
-* Development
-
-#+begin_src sh
-make deps              # once: install package-lint
-make all               # compile, checkdoc, package-lint, unit tests
-make test-integration  # against real servers (skipped if not installed)
-#+end_src
-
-The integration tests run against ty, zuban, rust-analyzer, jdtls,
-TypeScript's native server and clangd, found on =PATH= or in the environment
-variables =EGLOT_TRX_TY=, =EGLOT_TRX_ZUBAN=, =EGLOT_TRX_RUST_ANALYZER=,
-=EGLOT_TRX_JDTLS=, =EGLOT_TRX_TSC= (=tsc= of TypeScript 7 or later; an older
-=tsc= is skipped, as are the TypeScript tests without the TypeScript and TSX
-tree-sitter grammars) and =EGLOT_TRX_CLANGD= (the clangd tests need a C++
-standard library too).
+See [[file:docs/Development.org][docs/Development.org]] for the extension API and how to build and test.

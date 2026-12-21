@@ -86,7 +86,7 @@ Set with Customize or `setopt' to update buffers showing lenses."
   :initialize #'custom-initialize-default
   :group 'eglot-trx)
 
-(defcustom eglot-trx-code-lens-indicator 'left-margin
+(defcustom eglot-trx-code-lens-indicator 'right-margin
   "Margin in which to mark lines with code lenses, or nil for none.
 Clicking a marker runs a lens of its line; hovering over one shows
 them.  The margin is widened by the width of

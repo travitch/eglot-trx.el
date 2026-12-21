@@ -47,7 +47,7 @@
     ((python-mode python-ts-mode) "\\`python~")
     ((c-mode c-ts-mode) "\\`c\\'")
     ((c++-mode c++-ts-mode) "\\`cpp\\'")
-    ((js-mode js-ts-mode typescript-ts-mode) "\\`javascript\\'" "\\`dom\\'")
+    ((js-mode js-ts-mode typescript-ts-base-mode) "\\`javascript\\'" "\\`dom\\'")
     ((go-mode go-ts-mode) "\\`go\\'")
     ((java-mode java-ts-mode) "\\`openjdk~")
     ((emacs-lisp-mode) "\\`elisp\\'"))

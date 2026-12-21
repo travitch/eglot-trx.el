@@ -13,7 +13,9 @@
 (require 'eglot-trx-rust-analyzer)
 (require 'eglot-trx-zuban)
 (require 'eglot-trx-jdtls)
+(require 'eglot-trx-typescript)
 (require 'python)  ; For the derived-mode relationships of python-ts-mode.
+(require 'typescript-ts-mode)  ; And of tsx-ts-mode.
 (require 'cc-mode)
 
 (defmacro eglot-trx-test--with-config (config &rest body)
@@ -255,7 +257,12 @@ have unnamed server"
              (lambda (_) '("/usr/bin/uvx" "ty" "server"))))
     (should (eglot-trx-server-command-p 'srv "ty"))
     (should (eglot-trx-server-command-p 'srv "uvx"))
-    (should-not (eglot-trx-server-command-p 'srv "pyright"))))
+    (should-not (eglot-trx-server-command-p 'srv "pyright"))
+    ;; Arguments must follow the program.
+    (should (eglot-trx-server-command-p 'srv "ty" "server"))
+    (should (eglot-trx-server-command-p 'srv "uvx" "server"))
+    (should-not (eglot-trx-server-command-p 'srv "ty" "uvx"))
+    (should-not (eglot-trx-server-command-p 'srv "ty" "server" "--lsp"))))
 
 (ert-deftest eglot-trx-test-init-options-method ()
   (eglot-trx-test--with-config '((python-base-mode ty/workspace-diagnostics))
@@ -1587,6 +1594,419 @@ Type checking: enabled\nErrors in this file: reported\n"))
                 (eglot-trx-jdtls-initialization-options nil))
             (should (equal (eglot-trx-jdtls-contact) '("jdtls")))))
       (delete-directory dir t))))
+
+;;;; typescript
+
+(defmacro eglot-trx-test--as-typescript (command &rest body)
+  "Run BODY with the fake server `srv' started with COMMAND.
+It has no serverInfo yet, as before initialization."
+  (declare (indent 1) (debug t))
+  `(cl-letf (((symbol-function 'eglot--server-info) (lambda (_) nil))
+             ((symbol-function 'jsonrpc--process) (lambda (_) 'proc))
+             ((symbol-function 'process-command) (lambda (_) ,command)))
+     ,@body))
+
+(ert-deftest eglot-trx-test-typescript-extensions-registered ()
+  (dolist (name '(typescript/semantic-tokens typescript/source-actions
+                  typescript/source-definition typescript/project-info
+                  typescript/code-lens typescript/inlay-hints
+                  typescript/format-settings typescript/auto-close-tags))
+    (should (eglot-trx-extension-p (eglot-trx--extension name))))
+  (should (eq (eglot-trx--feature-for 'typescript/code-lens)
+              'eglot-trx-typescript)))
+
+(ert-deftest eglot-trx-test-typescript-server-p ()
+  (dolist (cmd '(("tsc" "--lsp" "--stdio")
+                 ("/opt/node/bin/tsc" "--lsp" "--stdio")
+                 ("npx" "tsc" "--lsp" "--stdio")
+                 ("tsgo" "--lsp" "--stdio")))
+    (eglot-trx-test--as-typescript cmd
+      (should (eglot-trx-typescript--server-p 'srv))))
+  (dolist (cmd '(("tsc" "--watch")
+                 ("typescript-language-server" "--stdio")
+                 ("rass" "ts")))
+    (eglot-trx-test--as-typescript cmd
+      (should-not (eglot-trx-typescript--server-p 'srv))))
+  ;; Once initialized, by its name.
+  (eglot-trx-test--as-typescript '("wrapper")
+    (cl-letf (((symbol-function 'eglot--server-info)
+               (lambda (_) '(:name "typescript" :version "7.1.2"))))
+      (should (eglot-trx-typescript--server-p 'srv)))))
+
+(ert-deftest eglot-trx-test-typescript-init-options ()
+  (eglot-trx-test--with-config '((typescript-ts-base-mode typescript/code-lens))
+    (eglot-trx-mode 1)
+    (eglot-trx-test--as-typescript '("tsc" "--lsp" "--stdio")
+      (cl-letf (((symbol-function 'eglot--major-modes)
+                 (lambda (_) '(tsx-ts-mode)))
+                ((symbol-function 'eglot--saved-initargs) (lambda (_) nil)))
+        (should (equal (eglot-initialization-options 'srv)
+                       '(:codeLensShowLocationsCommandName
+                         "eglot-trx.typescript.showLocations")))
+        ;; The user's options are kept, and win.
+        (cl-letf (((symbol-function 'eglot--saved-initargs)
+                   (lambda (_) '(:initializationOptions
+                                 (:codeLensShowLocationsCommandName "mine"
+                                  :disablePushDiagnostics t)))))
+          (should (equal (eglot-initialization-options 'srv)
+                         '(:codeLensShowLocationsCommandName "mine"
+                           :disablePushDiagnostics t)))))
+      ;; Other servers are left alone.
+      (cl-letf (((symbol-function 'eglot--major-modes)
+                 (lambda (_) '(typescript-ts-mode)))
+                ((symbol-function 'eglot--saved-initargs) (lambda (_) nil))
+                ((symbol-function 'process-command)
+                 (lambda (_) '("typescript-language-server" "--stdio"))))
+        (should (hash-table-p (eglot-initialization-options 'srv)))))))
+
+(ert-deftest eglot-trx-test-typescript-code-lens-configuration ()
+  (cl-flet ((conf (refs impls)
+              (let ((eglot-trx-typescript-references-code-lens refs)
+                    (eglot-trx-typescript-implementations-code-lens impls))
+                (plist-get (eglot-trx-typescript--code-lens-configuration 'srv)
+                           :js/ts))))
+    (should (equal (conf t t)
+                   '(:referencesCodeLens (:enabled t :showOnAllFunctions
+                                                   :json-false)
+                     :implementationsCodeLens
+                     (:enabled t :showOnInterfaceMethods :json-false
+                      :showOnAllClassMethods :json-false))))
+    (should (equal (conf 'all-functions '(class-methods))
+                   '(:referencesCodeLens (:enabled t :showOnAllFunctions t)
+                     :implementationsCodeLens
+                     (:enabled t :showOnInterfaceMethods :json-false
+                      :showOnAllClassMethods t))))
+    (should (equal (conf nil nil)
+                   '(:referencesCodeLens (:enabled :json-false
+                                          :showOnAllFunctions :json-false)
+                     :implementationsCodeLens
+                     (:enabled :json-false :showOnInterfaceMethods :json-false
+                      :showOnAllClassMethods :json-false))))))
+
+(ert-deftest eglot-trx-test-typescript-inlay-hints-configuration ()
+  (cl-flet ((conf (hints)
+              (let ((eglot-trx-typescript-inlay-hints hints))
+                (thread-first (eglot-trx-typescript--inlay-hints-configuration
+                               'srv)
+                              (plist-get :js/ts)
+                              (plist-get :inlayHints)))))
+    (should (equal (conf '(parameter-names variable-types))
+                   '(:parameterNames (:enabled "all")
+                     :parameterTypes (:enabled :json-false)
+                     :variableTypes (:enabled t)
+                     :propertyDeclarationTypes (:enabled :json-false)
+                     :functionLikeReturnTypes (:enabled :json-false)
+                     :enumMemberValues (:enabled :json-false))))
+    (should (equal (plist-get (conf '(literal-parameter-names return-types))
+                              :parameterNames)
+                   '(:enabled "literals")))
+    (should (equal (plist-get (conf nil) :parameterNames) '(:enabled "none")))
+    (should (cl-every (lambda (v) (or (stringp v) (not (eq t (plist-get v :enabled)))))
+                      (cl-loop for (_ v) on (conf nil) by #'cddr collect v)))))
+
+(ert-deftest eglot-trx-test-typescript-workspace-configuration ()
+  "The extensions' settings merge, under the user's."
+  (let ((buffer (generate-new-buffer " *ts*")))
+    (unwind-protect
+        (eglot-trx-test--with-config '((typescript-ts-base-mode
+                                        typescript/code-lens
+                                        typescript/inlay-hints
+                                        typescript/format-settings))
+          (eglot-trx-mode 1)
+          (with-current-buffer buffer
+            (setq-local indent-tabs-mode nil))
+          (cl-letf (((symbol-function 'eglot--project)
+                     (lambda (_) (cons 'transient temporary-file-directory)))
+                    ((symbol-function 'eglot--managed-buffers)
+                     (lambda (_) (list buffer)))
+                    ((symbol-function 'eglot-trx-indent-offset)
+                     (lambda (&optional _) 2)))
+            (eglot-trx-test--with-server
+                ("typescript" '(:codeLensProvider (:resolveProvider t)
+                                :inlayHintProvider t)
+                 '(typescript-ts-mode tsx-ts-mode))
+              (let* ((eglot-trx-typescript-inlay-hints '(variable-types))
+                     (eglot-workspace-configuration
+                      '(:js/ts (:referencesCodeLens (:enabled :json-false))
+                        :editor (:insertSpaces :json-false))))
+                (let* ((conf (eglot--workspace-configuration-plist 'srv))
+                       (js/ts (plist-get conf :js/ts)))
+                  (should (equal (plist-get js/ts :referencesCodeLens)
+                                 '(:enabled :json-false
+                                   :showOnAllFunctions :json-false)))
+                  (should (eq t (thread-first js/ts
+                                              (plist-get :implementationsCodeLens)
+                                              (plist-get :enabled))))
+                  (should (eq t (thread-first js/ts
+                                              (plist-get :inlayHints)
+                                              (plist-get :variableTypes)
+                                              (plist-get :enabled))))
+                  (should (equal (plist-get conf :editor)
+                                 '(:insertSpaces :json-false :tabSize 2))))
+                ;; And they answer workspace/configuration.
+                (should (equal (aref (eglot-handle-request
+                                      'srv 'workspace/configuration
+                                      :items [(:section "editor")])
+                                     0)
+                               '(:insertSpaces :json-false :tabSize 2)))))
+            ;; Not for other servers.
+            (eglot-trx-test--with-server ("vtsls" '(:codeLensProvider t)
+                                          '(typescript-ts-mode))
+              (let ((eglot-workspace-configuration nil))
+                (should-not (eglot--workspace-configuration-plist 'srv))))))
+      (kill-buffer buffer))))
+
+(ert-deftest eglot-trx-test-typescript-format-buffer ()
+  (let ((a (generate-new-buffer " *a*"))
+        (b (generate-new-buffer " *b*")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'eglot--managed-buffers)
+                   (lambda (_) (list a b)))
+                  ((symbol-function 'eglot-current-server) (lambda () 'srv)))
+          (with-current-buffer b
+            (cl-letf (((symbol-function 'eglot-managed-p) (lambda () t)))
+              (should (eq (eglot-trx-typescript--format-buffer 'srv) b))
+              (should (eq (eglot-trx-typescript--format-buffer 'other) a))))
+          (with-temp-buffer
+            (should (eq (eglot-trx-typescript--format-buffer 'srv) a)))
+          (cl-letf (((symbol-function 'eglot--managed-buffers) #'ignore))
+            (should-not (eglot-trx-typescript--format-configuration 'srv))))
+      (kill-buffer a)
+      (kill-buffer b))))
+
+(ert-deftest eglot-trx-test-typescript-format-advice ()
+  (with-temp-buffer
+    (setq-local tab-width 8)
+    (cl-letf (((symbol-function 'eglot-trx-indent-offset)
+               (lambda (&optional _) 2)))
+      (let ((orig (lambda (&rest args) (cons tab-width args))))
+        ;; Not active: Eglot's tab-width.
+        (should (equal (eglot-trx-typescript--format-advice orig 1 2)
+                       '(8 1 2)))
+        (setq eglot-trx--active '(typescript/format-settings))
+        (should (equal (eglot-trx-typescript--format-advice orig 1 2)
+                       '(2 1 2)))
+        (should (= tab-width 8))))))
+
+(ert-deftest eglot-trx-test-typescript-show-locations ()
+  (let ((eglot-trx--client-commands nil)
+        shown)
+    (funcall (eglot-trx-extension-setup
+              (eglot-trx--extension 'typescript/code-lens)))
+    (cl-letf (((symbol-function 'eglot-trx-show-locations)
+               (lambda (locs what) (setq shown (list locs what)))))
+      (eglot-execute 'srv '(:title "2 references"
+                            :command "eglot-trx.typescript.showLocations"
+                            :arguments ["file:///a.ts" (:line 0 :character 3)
+                                        [(:uri "file:///b.ts" :range r)]]))
+      (should (equal shown '([(:uri "file:///b.ts" :range r)] "location"))))
+    (funcall (eglot-trx-extension-teardown
+              (eglot-trx--extension 'typescript/code-lens)))
+    (should-not eglot-trx--client-commands)))
+
+(ert-deftest eglot-trx-test-typescript-source-actions ()
+  (with-temp-buffer
+    (let ((eglot-trx--active '(typescript/source-actions))
+          requested executed confirm)
+      (cl-letf (((symbol-function 'eglot--current-server-or-lose)
+                 (lambda () 'srv))
+                ((symbol-function 'eglot-code-actions)
+                 (lambda (_beg _end kind &rest _)
+                   (push kind requested)
+                   (unless (equal kind "source.fixAll.ts")
+                     (list (list :title kind :kind kind)))))
+                ((symbol-function 'eglot-execute)
+                 (lambda (_ action)
+                   (push (list (plist-get action :kind)
+                               eglot-confirm-server-edits)
+                         executed))))
+        (eglot-trx-typescript-sort-imports)
+        (should (equal requested '("source.sortImports.ts")))
+        (should (equal (caar executed) "source.sortImports.ts"))
+        (eglot-trx-typescript-organize-imports)
+        (eglot-trx-typescript-remove-unused-imports)
+        (should (equal (car requested) "source.removeUnusedImports.ts"))
+        (should (equal (cadr requested) "source.organizeImports.ts"))
+        ;; Nothing offered: say so.
+        (setq executed nil)
+        (let (said)
+          (cl-letf (((symbol-function 'message)
+                     (lambda (&rest args) (setq said (apply #'format args)))))
+            (eglot-trx-typescript-fix-all))
+          (should (equal said "Nothing to fix")))
+        (should-not executed)
+        ;; Before saving: in order, without confirmation.
+        (setq requested nil executed nil)
+        (let ((eglot-trx-typescript-source-actions-on-save
+               '(remove-unused-imports fix-all sort-imports))
+              (eglot-confirm-server-edits t))
+          (eglot-trx-typescript--before-save)
+          (setq confirm eglot-confirm-server-edits))
+        (should (equal (reverse requested)
+                       '("source.removeUnusedImports.ts" "source.fixAll.ts"
+                         "source.sortImports.ts")))
+        (should (equal (reverse executed)
+                       '(("source.removeUnusedImports.ts" nil)
+                         ("source.sortImports.ts" nil))))
+        (should (eq confirm t))
+        ;; Not when inactive.
+        (setq requested nil)
+        (let ((eglot-trx--active nil)
+              (eglot-trx-typescript-source-actions-on-save '(fix-all)))
+          (eglot-trx-typescript--before-save)
+          (should-error (eglot-trx-typescript-fix-all) :type 'user-error))
+        (should-not requested)))))
+
+(ert-deftest eglot-trx-test-typescript-source-actions-hook ()
+  (with-temp-buffer
+    (let ((ext (eglot-trx--extension 'typescript/source-actions)))
+      (funcall (eglot-trx-extension-enable ext))
+      (should (memq #'eglot-trx-typescript--before-save before-save-hook))
+      (funcall (eglot-trx-extension-disable ext))
+      (should-not (memq #'eglot-trx-typescript--before-save before-save-hook)))))
+
+(ert-deftest eglot-trx-test-typescript-source-definition ()
+  (with-temp-buffer
+    (let ((eglot-trx--active '(typescript/source-definition))
+          sent shown)
+      (cl-letf (((symbol-function 'eglot--current-server-or-lose)
+                 (lambda () 'srv))
+                ((symbol-function 'eglot--TextDocumentPositionParams)
+                 (lambda () '(:textDocument (:uri "file:///a.ts")
+                              :position (:line 1 :character 2))))
+                ((symbol-function 'eglot--request)
+                 (lambda (_ method params &rest _)
+                   (setq sent (list method params))
+                   [(:uri "file:///node_modules/x/index.js" :range r)]))
+                ((symbol-function 'eglot-trx-show-locations)
+                 (lambda (locs what) (setq shown (list locs what)))))
+        (eglot-trx-typescript-find-source-definition)
+        (should (equal sent '(:custom/textDocument/sourceDefinition
+                              (:textDocument (:uri "file:///a.ts")
+                               :position (:line 1 :character 2)))))
+        (should (equal shown '([(:uri "file:///node_modules/x/index.js"
+                                 :range r)]
+                               "source definition")))))))
+
+(ert-deftest eglot-trx-test-typescript-visit-tsconfig ()
+  (let* ((dir (make-temp-file "eglot-trx-ts" t))
+         (config (expand-file-name "tsconfig.json" dir))
+         (result `(:configFilePath ,config))
+         sent)
+    (unwind-protect
+        (with-temp-buffer
+          (setq eglot-trx--active '(typescript/project-info))
+          (write-region "{}\n" nil config)
+          (cl-letf (((symbol-function 'eglot--current-server-or-lose)
+                     (lambda () 'srv))
+                    ((symbol-function 'eglot--TextDocumentIdentifier)
+                     (lambda () '(:uri "file:///a.ts")))
+                    ((symbol-function 'eglot--request)
+                     (lambda (_ method params &rest _)
+                       (setq sent (list method params))
+                       result)))
+            (let ((inhibit-message t))
+              (eglot-trx-typescript-visit-tsconfig t))
+            (should (equal sent '(:custom/projectInfo
+                                  (:textDocument (:uri "file:///a.ts")))))
+            (save-window-excursion
+              (eglot-trx-typescript-visit-tsconfig)
+              (should (equal buffer-file-name config))
+              (kill-buffer))
+            ;; An inferred project.
+            (setq result '(:configFilePath ""))
+            (should-error (eglot-trx-typescript-visit-tsconfig)
+                          :type 'user-error)))
+      (delete-directory dir t))))
+
+(ert-deftest eglot-trx-test-typescript-auto-insert ()
+  (with-temp-buffer
+    (insert "x = <div>;")
+    (goto-char 10)
+    (let ((edit (lambda (text format)
+                  `(:_vs_textEditFormat ,format
+                    :_vs_textEdit (:range (:start (:line 0 :character 9)
+                                           :end (:line 0 :character 9))
+                                   :newText ,text)))))
+      ;; The closing tag follows point.
+      (eglot-trx-typescript--auto-insert (funcall edit "$0</div>" 2))
+      (should (equal (buffer-string) "x = <div></div>;"))
+      (should (= (point) 10))
+      ;; Escapes are undone.
+      (eglot-trx-typescript--auto-insert (funcall edit "$0</a\\$b>" 2))
+      (should (equal (buffer-string) "x = <div></a$b></div>;"))
+      ;; Plain text.
+      (eglot-trx-typescript--auto-insert (funcall edit "$0" 1))
+      (should (equal (buffer-string) "x = <div>$0</a$b></div>;"))
+      (should (= (point) 10)))))
+
+(ert-deftest eglot-trx-test-typescript-auto-close-request ()
+  (let (sent success)
+    (cl-flet ((type (file text &optional then)
+                ;; Type TEXT in a buffer visiting FILE, run THEN, then
+                ;; answer the request with a closing tag.
+                (with-temp-buffer
+                  (setq buffer-file-name (expand-file-name file "/p/"))
+                  (setq sent nil)
+                  (insert text)
+                  (let ((last-command-event (aref text (1- (length text)))))
+                    (eglot-trx-typescript--post-self-insert))
+                  (when then (funcall then))
+                  (when sent
+                    (funcall success
+                             '(:_vs_textEditFormat 2
+                               :_vs_textEdit
+                               (:range (:start (:line 0 :character 7)
+                                        :end (:line 0 :character 7))
+                                :newText "$0</a>"))))
+                  (prog1 (list sent (buffer-string) (point))
+                    (setq buffer-file-name nil)))))
+      (cl-letf (((symbol-function 'eglot-server-capable)
+                 (lambda (&rest caps)
+                   (and (equal caps '(:_vs_onAutoInsertProvider
+                                      :_vs_triggerCharacters))
+                        [">"])))
+                ((symbol-function 'eglot-current-server) (lambda () 'srv))
+                ((symbol-function 'eglot--signal-textDocument/didChange)
+                 #'ignore)
+                ((symbol-function 'eglot--TextDocumentIdentifier)
+                 (lambda () '(:uri "file:///p/v.tsx")))
+                ((symbol-function 'jsonrpc-async-request)
+                 (lambda (_ method params &rest args)
+                   (setq sent (list method params)
+                         success (plist-get args :success-fn)))))
+        (pcase-let ((`(,req ,text ,pt) (type "v.tsx" "x = <a>")))
+          (should (equal req '(:textDocument/_vs_onAutoInsert
+                               (:_vs_textDocument (:uri "file:///p/v.tsx")
+                                :_vs_position (:line 0 :character 7)
+                                :_vs_ch ">"))))
+          ;; The closing tag follows point.
+          (should (equal text "x = <a></a>"))
+          (should (= pt 8)))
+        ;; Not after arrows, other characters, or in .ts files.
+        (should-not (car (type "v.tsx" "f = () =>")))
+        (should-not (car (type "v.tsx" "x = <a")))
+        (should-not (car (type "v.ts" "x = <a>")))
+        (should-not (car (type "v.d.mts" "x = <a>")))
+        (should (equal (cdr (type "v.jsx" "x = <a>")) '("x = <a></a>" 8)))
+        ;; Not when the buffer changed meanwhile.
+        (pcase-let ((`(,req ,text ,_)
+                     (type "w.tsx" "x = <a>" (lambda () (insert " ")))))
+          (should req)
+          (should (equal text "x = <a> ")))))))
+
+(ert-deftest eglot-trx-test-typescript-semtok-setup ()
+  (let ((eglot-semantic-token-types '("class"))
+        (eglot-semantic-token-modifiers '("readonly"))
+        (eglot-trx--semtok-names nil)
+        (ext (eglot-trx--extension 'typescript/semantic-tokens)))
+    (funcall (eglot-trx-extension-setup ext))
+    (should (equal eglot-semantic-token-types '("class")))
+    (should (equal eglot-semantic-token-modifiers '("readonly" "local")))
+    (should (eq (get 'eglot-semantic-local 'face-alias)
+                'eglot-trx-typescript-local))
+    (funcall (eglot-trx-extension-teardown ext))
+    (should (equal eglot-semantic-token-modifiers '("readonly")))))
 
 (provide 'eglot-trx-test)
 ;;; eglot-trx-test.el ends here

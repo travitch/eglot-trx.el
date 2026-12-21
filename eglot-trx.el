@@ -339,17 +339,23 @@ several, let the user choose.  WHAT describes them in messages."
              `((window . ,(selected-window))
                (display-action)))))
 
-(defun eglot-trx-server-command-p (server program)
+(defun eglot-trx-server-command-p (server program &rest args)
   "Non-nil if SERVER's command line runs the executable PROGRAM.
 Useful before initialization, when the server's name is not yet
 known.  Matches PROGRAM anywhere in the command, so wrappers such as
-\"uvx ty server\" are recognized."
+\"uvx ty server\" are recognized.  If ARGS are given, each must also
+appear in the command line, verbatim, after PROGRAM: for programs
+that are only a language server with some option, such as \"tsc
+--lsp\"."
   (when-let* ((proc (ignore-errors (jsonrpc--process server)))
-              (cmd (process-command proc)))
-    (cl-some (lambda (arg)
-               (and (stringp arg)
-                    (equal (file-name-nondirectory arg) program)))
-             cmd)))
+              (cmd (process-command proc))
+              (tail (cl-loop for rest on cmd
+                             for arg = (car rest)
+                             when (and (stringp arg)
+                                       (equal (file-name-nondirectory arg)
+                                              program))
+                             return rest)))
+    (cl-every (lambda (arg) (member arg (cdr tail))) args)))
 
 ;;;; Initialization options and client capabilities
 

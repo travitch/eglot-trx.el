@@ -29,9 +29,15 @@ Requires Emacs 31.1 and Eglot 1.24 or later.
     'folding 'selection-range 'will-rename 'code-lens
     'jdtls/semantic-tokens 'jdtls/class-files 'jdtls/code-lens 'jdtls/prompts
     'jdtls/status 'jdtls/commands 'jdtls/format-settings)
+  (eglot-trx-enable '(typescript-ts-base-mode js-base-mode)
+    'folding 'selection-range 'will-rename 'diagnostic-refresh 'code-lens
+    'typescript/source-actions 'typescript/source-definition
+    'typescript/project-info 'typescript/code-lens 'typescript/inlay-hints
+    'typescript/format-settings 'typescript/auto-close-tags)
   (keymap-set eglot-mode-map "C-c e t" 'eglot-trx-command-map)
   (keymap-set eglot-trx-command-map "R" 'eglot-trx-rust-analyzer-command-map)
-  (keymap-set eglot-trx-command-map "J" 'eglot-trx-jdtls-command-map))
+  (keymap-set eglot-trx-command-map "J" 'eglot-trx-jdtls-command-map)
+  (keymap-set eglot-trx-command-map "T" 'eglot-trx-typescript-command-map))
 #+end_src
 
 ~eglot-trx-enable~ takes a major mode, a list of major modes, or ~t~ (meaning
@@ -436,6 +442,105 @@ Notes:
 - jdtls is recognized by its name once started, and before that by its
   command line (the =jdtls= launcher, or =java= with the Equinox launcher jar).
 
+** typescript
+
+For the native language server of TypeScript 7 (=tsc --lsp --stdio=, called
+=tsgo= in the previews), for TypeScript and JavaScript. It calls itself
+=typescript=. Not for typescript-language-server or vtsls, which wrap the older
+JavaScript TypeScript.
+
+| Extension                      | Effect                                                                                                    |
+|--------------------------------+-----------------------------------------------------------------------------------------------------------|
+| ~typescript/source-actions~    | Organize imports, sort imports, remove unused imports, fix all; optionally before saving.                |
+| ~typescript/source-definition~ | ~eglot-trx-typescript-find-source-definition~ goes to a library's JavaScript source, not its =.d.ts=.     |
+| ~typescript/project-info~      | ~eglot-trx-typescript-visit-tsconfig~ visits the =tsconfig.json= (or =jsconfig.json=) the file belongs to. |
+| ~typescript/code-lens~         | "N references" and "N implementations" lenses, and the client command they run (use with ~code-lens~).   |
+| ~typescript/inlay-hints~       | Turns on the server's inlay hints, which are all off by default (Eglot shows them).                      |
+| ~typescript/format-settings~   | Tells the server the buffer's indentation, for formatting and for the code that code actions write.      |
+| ~typescript/auto-close-tags~   | Typing the =>= of a JSX opening tag inserts its closing tag.                                              |
+| ~typescript/semantic-tokens~   | Adds the server's =local= token modifier (face ~eglot-trx-typescript-local~, empty until you customize it). |
+
+The commands are in ~eglot-trx-typescript-command-map~:
+
+| Key | Command                                       |                                                       |
+|-----+-----------------------------------------------+-------------------------------------------------------|
+| =o= | ~eglot-trx-typescript-organize-imports~       | Remove unused imports and sort the rest               |
+| =s= | ~eglot-trx-typescript-sort-imports~           | Sort the imports                                      |
+| =u= | ~eglot-trx-typescript-remove-unused-imports~  | Remove the unused imports                             |
+| =f= | ~eglot-trx-typescript-fix-all~                | Add missing imports, implement interfaces...          |
+| =d= | ~eglot-trx-typescript-find-source-definition~ | Go to the JavaScript source of the definition at point |
+| =c= | ~eglot-trx-typescript-visit-tsconfig~         | Visit the file's =tsconfig.json= (=C-u=: show its name) |
+
+#+begin_src emacs-lisp
+(add-to-list 'eglot-server-programs
+             '(((js-mode :language-id "javascript")
+                (js-ts-mode :language-id "javascript")
+                (tsx-ts-mode :language-id "typescriptreact")
+                (typescript-ts-mode :language-id "typescript"))
+               . ("tsc" "--lsp" "--stdio")))
+(eglot-trx-enable '(typescript-ts-base-mode js-base-mode)
+  'folding 'selection-range 'will-rename 'diagnostic-refresh 'code-lens
+  'typescript/source-actions 'typescript/source-definition
+  'typescript/project-info 'typescript/code-lens 'typescript/inlay-hints
+  'typescript/format-settings 'typescript/auto-close-tags)
+(setopt eglot-trx-typescript-source-actions-on-save '(organize-imports))
+#+end_src
+
+~typescript-ts-base-mode~ covers ~typescript-ts-mode~ and ~tsx-ts-mode~, and
+~js-base-mode~ covers ~js-mode~ (and ~js-jsx-mode~) and ~js-ts-mode~. The
+=:language-id= entries matter: Eglot would otherwise derive them from the
+mode names, sending =tsx= and =js=.
+
+Notes:
+- The source actions are only offered when asked for by kind, so
+  =M-x eglot-code-actions= never lists them. Eglot's own
+  ~eglot-code-action-organize-imports~ works too; the others have no Eglot
+  command. ~eglot-trx-typescript-source-actions-on-save~ lists the actions to
+  apply before saving (among ~organize-imports~, ~sort-imports~,
+  ~remove-unused-imports~ and ~fix-all~), in order; their edits are applied
+  without confirmation.
+- ~typescript/code-lens~ tells the server which command its lenses should run
+  (=codeLensShowLocationsCommandName=, an initialization option), so restart a
+  running server (=M-x eglot-reconnect=). Which declarations get lenses is set
+  by ~eglot-trx-typescript-references-code-lens~ (exported declarations, or
+  all functions too) and ~eglot-trx-typescript-implementations-code-lens~
+  (interfaces and abstract members, optionally the methods of interfaces or
+  classes). They are sent as workspace configuration, under
+  =:js/ts (:referencesCodeLens ... :implementationsCodeLens ...)=; values in
+  ~eglot-workspace-configuration~ win.
+- ~eglot-trx-typescript-inlay-hints~ chooses the hints: parameter names (or
+  only at literal arguments), types of untyped parameters, variables and
+  properties, return types and enum values. They are sent as workspace
+  configuration under =:js/ts (:inlayHints ...)=, where your own settings win.
+  Setting these options with Customize or ~setopt~ sends the configuration to
+  running servers.
+- Eglot sends ~tab-width~ as the indentation of formatting requests, and the
+  server indents by it: 8 columns in a ~typescript-ts-mode~ buffer indented by
+  2. ~typescript/format-settings~ sends the indentation step instead
+  (~typescript-ts-mode-indent-offset~ or ~js-indent-level~, see
+  ~eglot-trx-formatting-options~). It also sends it as the =editor= section
+  of the workspace configuration (=tabSize=, =insertSpaces=), which the
+  server uses for the code that quick fixes, fix all and completions write
+  (by default indented by 4). That setting is for the whole server, taken
+  from one of its buffers when the configuration is sent; an =:editor= of
+  your own in ~eglot-workspace-configuration~ wins.
+- ~typescript/auto-close-tags~ uses the server's =textDocument/_vs_onAutoInsert=,
+  so it knows JSX: =<div>= gets =</div>=, a fragment =<>= gets =</>=, but a
+  generic type argument or a comparison gets nothing. It is not used in
+  =.ts=, =.mts= and =.cts= files. Turn it off on the server side with
+  =:js/ts (:autoClosingTags :json-false)=.
+- The server reads the rest of its settings from the =js/ts=, =typescript=,
+  =javascript= and =editor= sections of the workspace configuration (the
+  names VS Code uses, e.g. =(:js/ts (:preferences (:quoteStyle "single")))=),
+  merged, with =js/ts= winning.
+- ~typescript/semantic-tokens~ needs the modifier advertised when the server
+  starts: restart a running server.
+- The server offers pull diagnostics, and asks for them to be pulled again
+  when they may have changed (=workspace/diagnostic/refresh=), so
+  ~diagnostic-refresh~ is worth enabling. It offers no workspace diagnostics.
+- It is recognized by its name once started, and before that by its command
+  line (=tsc= or =tsgo= with =--lsp=, so =npx tsc --lsp --stdio= works too).
+
 * Writing extensions
 
 #+begin_src emacs-lisp
@@ -465,7 +570,9 @@ typically calls ~eglot-trx-server-command-p~, e.g. ~(lambda (server)
 
 ~:init-options~ and ~:client-capabilities~ functions run before the server has
 said who it is, so server-specific ones should check the server's identity
-with ~eglot-trx-server-command-p~.
+with ~eglot-trx-server-command-p~. Extra arguments to it must also appear in
+the command line after the program, for programs that are a language server
+only with some option: ~(eglot-trx-server-command-p server "tsc" "--lsp")~.
 
 ~:workspace-configuration~ is for settings that a server only reads with
 =workspace/configuration= or =workspace/didChangeConfiguration=, not from its
@@ -519,5 +626,12 @@ rather than buffers can use ~eglot-trx-enabled-for-server-p~.
 #+begin_src sh
 make deps              # once: install package-lint
 make all               # compile, checkdoc, package-lint, unit tests
-make test-integration  # against real ty, zuban and rust-analyzer (skipped if not installed)
+make test-integration  # against real servers (skipped if not installed)
 #+end_src
+
+The integration tests run against ty, zuban, rust-analyzer, jdtls and
+TypeScript's native server, found on =PATH= or in the environment variables
+=EGLOT_TRX_TY=, =EGLOT_TRX_ZUBAN=, =EGLOT_TRX_RUST_ANALYZER=, =EGLOT_TRX_JDTLS=
+and =EGLOT_TRX_TSC= (=tsc= of TypeScript 7 or later; an older =tsc= is
+skipped, as are the TypeScript tests without the TypeScript and TSX
+tree-sitter grammars).

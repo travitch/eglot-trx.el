@@ -1873,6 +1873,248 @@ The definition is in FILE of DIR at LINE and COL."
   (should-not (eglot-trx-docview--language-mode-p "js" 'json-ts-mode))
   (should (eglot-trx-docview--language-mode-p "py" 'python-ts-mode)))
 
+;;;; Go
+
+(ert-deftest eglot-trx-docview-test-go-parse-link ()
+  "gopls's links give the package, version and symbol."
+  (should (equal (eglot-trx-docview-go-parse-link
+                  "https://pkg.go.dev/fmt#Println")
+                 '(:package "fmt" :version nil :pkgsite "fmt"
+                            :symbol "Println")))
+  (should (equal (eglot-trx-docview-go-parse-link
+                  "https://pkg.go.dev/golang.org/x/text@v0.31.0/language#Tag.Base")
+                 '(:package "golang.org/x/text/language" :version "v0.31.0"
+                            :pkgsite "golang.org/x/text@v0.31.0/language"
+                            :symbol "Tag.Base")))
+  (should (equal (eglot-trx-docview-go-parse-link "https://pkg.go.dev/strings")
+                 '(:package "strings" :version nil :pkgsite "strings"
+                            :symbol nil)))
+  (should-not (eglot-trx-docview-go-parse-link nil))
+  (should (equal (eglot-trx-docview-go-hover-link
+                  '(:contents (:kind "markdown" :value "```go\nfunc fmt.Println()\n```\n\n\
+Println formats.\n\n---\n\n[`fmt.Println` on pkg.go.dev](https://pkg.go.dev/fmt#Println)")))
+                 "https://pkg.go.dev/fmt#Println"))
+  (should-not (eglot-trx-docview-go-hover-link
+               '(:contents (:kind "plaintext" :value "func fmt.Println()")))))
+
+(ert-deftest eglot-trx-docview-test-go-hover-symbol ()
+  "Methods are named by their type, packages by nothing."
+  (cl-flet ((sym (text symbol)
+              (eglot-trx-docview-go-hover-symbol
+               `(:contents (:kind "plaintext" :value ,text)) symbol)))
+    (should (equal (sym "func (b *strings.Builder) WriteString(s string) (int, error)"
+                        "WriteString")
+                   "Builder.WriteString"))
+    (should (equal (sym "func (Person) Greet()" "Greet") "Person.Greet"))
+    (should (equal (sym "func (m *Map[K, V]) Get(k K) V" "Get") "Map.Get"))
+    (should (equal (sym "func fmt.Sprintf(format string, a ...any) string"
+                        "Sprintf")
+                   "Sprintf"))
+    (should-not (sym "package fmt\nPackage fmt implements formatted I/O." "fmt"))
+    (should-not (eglot-trx-docview-go-hover-symbol
+                 '(:contents (:kind "markdown" :value "```go\npackage fmt\n```"))
+                 "fmt"))
+    (should (equal (eglot-trx-docview-go-hover-symbol nil "x") "x"))))
+
+(defun eglot-trx-docview-test--write (file text)
+  "Write TEXT to FILE, making its directory."
+  (make-directory (file-name-directory file) t)
+  (write-region text nil file nil 'silent))
+
+(ert-deftest eglot-trx-docview-test-go-package-of-dir ()
+  "Packages are found from go.mod, the module cache and Go's VERSION."
+  (let ((root (file-name-as-directory (make-temp-file "eglot-trx-go" t))))
+    (unwind-protect
+        (cl-flet ((file (name text)
+                    (eglot-trx-docview-test--write (expand-file-name name root)
+                                                   text))
+                  (pkg (dir)
+                    (eglot-trx-docview-go-package-of-dir
+                     (expand-file-name dir root))))
+          (file "work/go.mod" "// The module.\nmodule example.com/work\n\ngo 1.22\n")
+          (file "work/a/b/x.go" "package b\n")
+          (file "work/vendor/github.com/v/w/x.go" "package w\n")
+          (file "mod/golang.org/x/text@v0.31.0/go.mod"
+                "module golang.org/x/text\n")
+          (file "mod/github.com/!burnt!sushi/toml@v1.6.0/go.mod"
+                "module github.com/BurntSushi/toml\n")
+          (file "goroot/VERSION" "go1.30.1\ntime 2026-12-04T21:51:27Z\n")
+          (file "goroot/src/go.mod" "module std\n")
+          (file "goroot/src/strings/x.go" "package strings\n")
+          (file "goroot/src/cmd/go.mod" "module cmd\n")
+          (should (equal (pkg "work/a/b/")
+                         '(:package "example.com/work/a/b" :version nil
+                                    :pkgsite "example.com/work/a/b")))
+          (should (equal (pkg "work/")
+                         '(:package "example.com/work" :version nil
+                                    :pkgsite "example.com/work")))
+          (should (equal (pkg "work/vendor/github.com/v/w/")
+                         '(:package "github.com/v/w" :pkgsite "github.com/v/w")))
+          (should (equal (pkg "mod/golang.org/x/text@v0.31.0/language/")
+                         '(:package "golang.org/x/text/language"
+                                    :version "v0.31.0"
+                                    :pkgsite "golang.org/x/text@v0.31.0/language")))
+          ;; The module path is read from go.mod, not decoded.
+          (should (equal (plist-get (pkg "mod/github.com/!burnt!sushi/toml@v1.6.0/")
+                                    :package)
+                         "github.com/BurntSushi/toml"))
+          (should (equal (pkg "goroot/src/strings/")
+                         '(:package "strings" :version "go1.30.1"
+                                    :pkgsite "strings@go1.30.1")))
+          (should (equal (plist-get (pkg "goroot/src/cmd/go/") :package)
+                         "cmd/go"))
+          (should-not (pkg "goroot/src/"))
+          (should-not (pkg "elsewhere/")))
+      (delete-directory root t))))
+
+(ert-deftest eglot-trx-docview-test-go-doc-args ()
+  "go doc is given directories, except in the module cache."
+  (should (equal (eglot-trx-docview-go-doc-args
+                  '(:go-dir "/w/m/" :go-package "example.com/m"
+                            :go-symbol "Person.Greet"))
+                 '("--" "/w/m" "Person.Greet")))
+  ;; Unexported: -u.
+  (should (equal (eglot-trx-docview-go-doc-args
+                  '(:go-dir "/w/m/" :go-package "example.com/m"
+                            :go-symbol "count"))
+                 '("-u" "--" "/w/m" "count")))
+  (should (equal (eglot-trx-docview-go-doc-args
+                  '(:go-dir "/w/m/" :go-symbol "Person.greet"))
+                 '("-u" "--" "/w/m" "Person.greet")))
+  (should (equal (eglot-trx-docview-go-doc-args
+                  '(:go-dir "/mod/golang.org/x/text@v0.31.0/language/"
+                            :go-package "golang.org/x/text/language"
+                            :go-symbol "Tag"))
+                 '("--" "golang.org/x/text/language" "Tag")))
+  ;; A package.
+  (should (equal (eglot-trx-docview-go-doc-args '(:go-package "fmt"))
+                 '("--" "fmt")))
+  (should-not (eglot-trx-docview-go-doc-args '(:names ("x")))))
+
+(ert-deftest eglot-trx-docview-test-go-render-doc ()
+  "go doc's package line is a note, and its documentation unindented."
+  (let ((text (eglot-trx-docview-go-render-doc
+               "package demo // import \"example.com/demo\"\n\n\
+type Person struct {\n\tName string\n}\n    Person is someone.\n\n\
+func NewPerson() *Person\n")))
+    (should (equal (substring-no-properties text)
+                   "package demo // import \"example.com/demo\"\n\n\
+type Person struct {\n\tName string\n}\nPerson is someone.\n\n\
+func NewPerson() *Person"))
+    (should (eq (get-text-property 0 'face text) 'eglot-trx-docview-note))))
+
+(ert-deftest eglot-trx-docview-test-go-private ()
+  "Private and, by default, unversioned modules are not looked up."
+  (should (eglot-trx-docview-go-private-p "corp.example.com/x/y"
+                                          '("corp.example.com")))
+  (should (eglot-trx-docview-go-private-p "github.com/acme/secret/z"
+                                          '("github.com/acme/*" "other.org")))
+  (should-not (eglot-trx-docview-go-private-p "github.com/acme"
+                                              '("github.com/acme/*")))
+  (should-not (eglot-trx-docview-go-private-p "github.com/other/x"
+                                              '("github.com/acme/*")))
+  (let ((eglot-trx-docview-go--goprivate "corp.example.com"))
+    (should (equal (eglot-trx-docview-go-pkgsite-page
+                    '(:go-package "strings" :go-version "go1.30.1"
+                                  :go-pkgsite "strings@go1.30.1"))
+                   "https://pkg.go.dev/strings@go1.30.1"))
+    (should (equal (eglot-trx-docview-go-pkgsite-page
+                    '(:go-package "golang.org/x/text" :go-version "v0.31.0"
+                                  :go-pkgsite "golang.org/x/text@v0.31.0"))
+                   "https://pkg.go.dev/golang.org/x/text@v0.31.0"))
+    (should-not (eglot-trx-docview-go-pkgsite-page
+                 '(:go-package "corp.example.com/lib" :go-version "v1.0.0"
+                               :go-pkgsite "corp.example.com/lib@v1.0.0")))
+    (should-not (eglot-trx-docview-go-pkgsite-page
+                 '(:go-package "example.com/work" :go-pkgsite "example.com/work")))
+    (let ((eglot-trx-docview-go-pkgsite-unversioned t))
+      (should (eglot-trx-docview-go-pkgsite-page
+               '(:go-package "example.com/work" :go-pkgsite "example.com/work"))))))
+
+(defun eglot-trx-docview-test--pkgsite (symbol)
+  "Return the text the `pkg-go-dev' source shows for SYMBOL of the fixture."
+  (let ((html (with-temp-buffer
+                (insert-file-contents
+                 (expand-file-name "pkgsite/demo.html"
+                                   eglot-trx-docview-test--fixtures))
+                (buffer-string)))
+        (eglot-trx-docview-go--goprivate "")
+        url result)
+    (cl-letf (((symbol-function 'eglot-trx-docview-fetch)
+               (lambda (u done) (setq url u) (funcall done 'ok html) nil)))
+      (eglot-trx-docview-go--pkgsite-request
+       `(:go-package "example.org/demo" :go-version "v1.2.3"
+                     :go-pkgsite "example.org/demo@v1.2.3" :go-symbol ,symbol)
+       (lambda (status payload) (setq result (cons status payload)))))
+    (should (equal url "https://pkg.go.dev/example.org/demo@v1.2.3"))
+    (should (eq (car result) 'ok))
+    (and (cdr result)
+         (substring-no-properties
+          (eglot-trx-docview-go--pkgsite-render (cdr result))))))
+
+(ert-deftest eglot-trx-docview-test-pkgsite ()
+  "The `pkg-go-dev' source shows the symbol's part of its page."
+  (let ((text (eglot-trx-docview-test--pkgsite "Greet")))
+    (should (string-prefix-p "pkg.go.dev · example.org/demo v1.2.3\n\n" text))
+    (should (string-search "func Greet(name string) string" text))
+    (should (string-search "Greet greets name." text))
+    (should (string-search "fmt.Println(demo.Greet(\"Ann\"))" text))
+    (should (string-search "hello Ann" text))
+    (should-not (string-search "¶" text))
+    (should-not (string-search "Run" text))
+    (should-not (string-search "Person" text)))
+  ;; A type, without its constructors and methods.
+  (let ((text (eglot-trx-docview-test--pkgsite "Person")))
+    (should (string-search "type Person struct {" text))
+    (should (string-search "A Person is someone to greet." text))
+    (should-not (string-search "NewPerson" text))
+    (should-not (string-search "Hug" text)))
+  (let ((text (eglot-trx-docview-test--pkgsite "Person.Hug")))
+    (should (string-search "func (p *Person) Hug()" text))
+    (should (string-search "Hug hugs p." text))
+    (should-not (string-search "someone" text)))
+  ;; Variables and constants, up to the next declaration.
+  (let ((text (eglot-trx-docview-test--pkgsite "ErrRude")))
+    (should (string-search "var ErrRude = errors.New(\"rude\")" text))
+    (should (string-search "ErrRude is returned to rude people." text))
+    (should-not (string-search "Count" text)))
+  (let ((text (eglot-trx-docview-test--pkgsite "Hello")))
+    (should (string-search "Hello = \"hello\" // the greeting" text))
+    (should (string-search "Greetings." text))
+    (should-not (string-search "View Source" text)))
+  ;; The package.
+  (let ((text (eglot-trx-docview-test--pkgsite nil)))
+    (should (string-search "Package demo greets people." text))
+    (should-not (string-search "Overview" text)))
+  (should-not (eglot-trx-docview-test--pkgsite "Missing")))
+
+(ert-deftest eglot-trx-docview-test-pkgsite-missing ()
+  "Unpublished modules show nothing; other failures are errors."
+  (let (result)
+    (cl-letf (((symbol-function 'eglot-trx-docview-fetch)
+               (lambda (_u done) (funcall done 'error "HTTP 404") nil)))
+      (eglot-trx-docview-go--pkgsite-request
+       '(:go-package "example.org/x" :go-version "v1.0.0"
+                     :go-pkgsite "example.org/x@v1.0.0" :go-symbol "X")
+       (lambda (status payload) (setq result (cons status payload)))))
+    (should (equal result '(ok)))
+    (cl-letf (((symbol-function 'eglot-trx-docview-fetch)
+               (lambda (_u done) (funcall done 'error "HTTP 500") nil)))
+      (eglot-trx-docview-go--pkgsite-request
+       '(:go-package "example.org/x" :go-version "v1.0.0"
+                     :go-pkgsite "example.org/x@v1.0.0" :go-symbol "X")
+       (lambda (status payload) (setq result (cons status payload)))))
+    (should (equal result '(error . "HTTP 500")))))
+
+(ert-deftest eglot-trx-docview-test-go-sources ()
+  "Go buffers get the Go sources."
+  (let ((eglot-trx-docview-sources-alist
+         (default-toplevel-value 'eglot-trx-docview-sources-alist)))
+    (with-temp-buffer
+      (setq major-mode 'go-ts-mode)
+      (should (equal (eglot-trx-docview--buffer-sources)
+                     '(lsp-hover go-doc pkg-go-dev))))))
+
 (ert-deftest eglot-trx-docview-test-extension ()
   "The `docview' extension is registered and turns the mode on."
   (should (eglot-trx--extension 'docview t))

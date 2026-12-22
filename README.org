@@ -121,16 +121,18 @@ Eglot sends the server.
 =C-c e t v= (~eglot-trx-docview-toggle~) shows a buffer documenting the symbol
 at point, with a section per source:
 
-| Source      | Order | Default in         | Shows                                                                                     |
-|-------------+-------+--------------------+-------------------------------------------------------------------------------------------|
-| ~lsp-hover~ |    10 | all modes          | The language server's hover                                                               |
-| ~docs-rs~   |    20 | Rust               | The item's rustdoc page (docs.rs, doc.rust-lang.org, or local)                            |
-| ~javadoc~   |    20 | Java               | The class's or member's Javadoc                                                           |
-| ~mdn~       |    24 | JavaScript/TS      | The MDN page of a built-in (=Array.prototype.map=) or Web API                             |
-| ~nodejs~    |    26 | JavaScript/TS      | The nodejs.org documentation of a Node.js API (=fs.readFileSync=)                         |
-| ~devdocs~   |    30 | all modes          | Documents installed with [[https://github.com/astoff/devdocs.el][devdocs]] (~M-x devdocs-install~), offline                     |
-| ~pypi~      |    40 | Python             | The PyPI page of the installed package defining the symbol                                |
-| ~npm~       |    40 | JavaScript/TS      | The package defining the symbol, from =node_modules= or the npm registry                  |
+| Source       | Order | Default in    | Shows                                                                      |
+|--------------+-------+---------------+----------------------------------------------------------------------------|
+| ~lsp-hover~  |    10 | all modes     | The language server's hover                                                |
+| ~docs-rs~    |    20 | Rust          | The item's rustdoc page (docs.rs, doc.rust-lang.org, or local)             |
+| ~go-doc~     |    20 | Go            | What =go doc= says, offline: for a type, also its constructors and methods |
+| ~javadoc~    |    20 | Java          | The class's or member's Javadoc                                            |
+| ~mdn~        |    24 | JavaScript/TS | The MDN page of a built-in (=Array.prototype.map=) or Web API              |
+| ~pkg-go-dev~ |    25 | Go            | The symbol's part of its pkg.go.dev page, with examples                    |
+| ~nodejs~     |    26 | JavaScript/TS | The nodejs.org documentation of a Node.js API (=fs.readFileSync=)          |
+| ~devdocs~    |    30 | all but Go    | Documents installed with [[https://github.com/astoff/devdocs.el][devdocs]] (~M-x devdocs-install~), offline          |
+| ~pypi~       |    40 | Python        | The PyPI page of the installed package defining the symbol                 |
+| ~npm~        |    40 | JavaScript/TS | The package defining the symbol, from =node_modules= or the npm registry   |
 
 ~eglot-trx-docview-sources-alist~ maps major modes to sources (JavaScript/TS
 means ~js-mode~, ~js-ts-mode~, ~typescript-ts-mode~ and ~tsx-ts-mode~).
@@ -179,6 +181,11 @@ server's hover and definition, and language-specific information:
   parameter types, and names for DevDocs (=String.toUpperCase=).
 - *C/C++* (clangd): qualified names from =textDocument/symbolInfo=
   (=std::vector::push_back=), as DevDocs's =cpp= document names entries.
+- *Go* (gopls): the package from the definition's directory (the module path
+  of its =go.mod=, the version of module cache directories, the Go version
+  for the standard library), and the symbol from the hover, qualified by its
+  type for methods (=Builder.WriteString=). On a package name, as in
+  =fmt.Println=, the package of the import.
 - *JavaScript/TypeScript* (any server): the dotted expression at point, with
   imports and requires resolved (=fs.readFileSync=, =path.join=), then the
   definition:
@@ -233,6 +240,17 @@ server's hover and definition, and language-specific information:
   documents contain the same pages, so ~mdn~ and ~nodejs~ stay empty when
   ~devdocs~ has the symbol, unless ~eglot-trx-docview-javascript-prefer-devdocs~
   is nil.
+- *go-doc*: runs =go doc= (~eglot-trx-docview-go-program~) with the package's
+  directory, or its import path for modules in the module cache; =-u= for
+  unexported symbols. On a package, its documentation and index.
+- *pkg-go-dev*: the symbol's declaration, documentation and examples, from
+  the page of the version in use (=strings@go1.25.1=,
+  =golang.org/x/text@v0.31.0/language=) on ~eglot-trx-docview-go-pkgsite-url~.
+  Packages of modules matching =GOPRIVATE= are never looked up there, nor,
+  unless ~eglot-trx-docview-go-pkgsite-unversioned~, those of the modules you
+  are working on, which have no version. Go buffers don't use ~devdocs~ by
+  default: DevDocs' Go document only has the standard library, which
+  ~go-doc~ and ~pkg-go-dev~ cover too.
 
 ** Caching and network
 
@@ -246,7 +264,7 @@ files are never cached.
 
 Set ~eglot-trx-docview-network~ to nil to never fetch: ~docs-rs~ and ~javadoc~
 then use only local documentation, ~npm~ only installed packages, and ~pypi~,
-~mdn~ and ~nodejs~ only the cache.
+~mdn~, ~nodejs~ and ~pkg-go-dev~ only the cache.
 
 ** Writing sources
 
@@ -262,7 +280,7 @@ subject. ~eglot-trx-docview-fetch~, ~eglot-trx-docview-render-html~ and
 
 Their names are prefixed with the server name, and they are defined in
 =eglot-trx-SERVER.el=, which is loaded on demand. Extensions exist for ty,
-zuban, rust-analyzer, jdtls, the TypeScript 7 server and clangd; see
+zuban, rust-analyzer, jdtls, the TypeScript 7 server, clangd and gopls; see
 [[file:docs/LanguageServers.org][docs/LanguageServers.org]] for what each provides and how to set it up.
 
 * Writing extensions and development

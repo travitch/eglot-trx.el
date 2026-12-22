@@ -34,8 +34,8 @@
 ;; - A *source* (`eglot-trx-docview-define-source') turns a subject
 ;;   into one section, asynchronously.  The generic sources are
 ;;   `lsp-hover' (here) and `devdocs' (eglot-trx-docview-devdocs);
-;;   `docs-rs', `pypi', `javadoc', `npm', `mdn' and `nodejs' are
-;;   per-language backends.
+;;   `docs-rs', `pypi', `javadoc', `npm', `mdn', `nodejs', `go-doc'
+;;   and `pkg-go-dev' are per-language backends.
 ;;   `eglot-trx-docview-sources-alist' chooses the sources per mode.
 ;; - A *view* shows the sections for one location.  The *following*
 ;;   view tracks the symbol at point in the most recently used buffer
@@ -97,6 +97,7 @@
     ((java-mode java-ts-mode) lsp-hover javadoc devdocs)
     ((js-mode js-ts-mode typescript-ts-base-mode)
      lsp-hover mdn nodejs devdocs npm)
+    ((go-mode go-ts-mode) lsp-hover go-doc pkg-go-dev)
     (t lsp-hover devdocs))
   "Which sources the documentation view shows, per major mode.
 Each element is (MODES SOURCE...).  MODES is a major mode, a list of
@@ -1649,5 +1650,6 @@ Return DOM."
 (require 'eglot-trx-docview-java)
 (require 'eglot-trx-docview-javascript)
 (require 'eglot-trx-docview-c)
+(require 'eglot-trx-docview-go)
 
 ;;; eglot-trx-docview.el ends here

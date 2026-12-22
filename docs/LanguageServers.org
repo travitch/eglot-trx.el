@@ -352,3 +352,91 @@ Notes:
   ~eglot-trx-clangd-memory-threshold~ (1 MiB).
 - clangd is recognized by its name once started, and before that by its
   command line (=clangd=, or =clangd-18= as some distributions install it).
+
+* gopls
+
+For [[https://go.dev/gopls][gopls]], the Go language server (tested with gopls 0.25).
+
+| Extension                | Effect                                                                                                      |
+|--------------------------+-------------------------------------------------------------------------------------------------------------|
+| ~gopls/semantic-tokens~  | Turns on gopls's semantic tokens (off by default) and fontifies its non-standard ones: labels, format directives such as =%d=, and modifiers giving the kind of a variable's type. |
+| ~gopls/inlay-hints~      | Turns on the inlay hints chosen in ~eglot-trx-gopls-inlay-hints~, all off by default (Eglot shows them).    |
+| ~gopls/code-lens~        | Turns on the lenses chosen in ~eglot-trx-gopls-code-lenses~ ("run test" by default), and runs tests with ~compile~ (use with ~code-lens~). |
+| ~gopls/tests~            | Runs the test, benchmark, fuzz test or example at point, or the package's tests, with ~compile~.            |
+| ~gopls/document-links~   | Makes the links gopls finds clickable: import paths (to pkg.go.dev) and URLs in comments.                   |
+| ~gopls/new-files~        | Fills a new, empty Go file with its package clause, and the copyright header of the package's other files. |
+| ~gopls/dialogs~          | Asks, in the minibuffer, the questions of the refactorings that need input (see below).                    |
+| ~gopls/commands~         | Add an import; go get, go mod tidy, go generate, govulncheck; toggle compiler optimization details.         |
+| ~gopls/debug~            | Shows gopls's views (the builds it knows), its memory and workspace statistics, and its debug web server.   |
+
+The commands are in ~eglot-trx-gopls-command-map~:
+
+| Key | Command                                    |                                                                     |
+|-----+--------------------------------------------+---------------------------------------------------------------------|
+| =t= | ~eglot-trx-gopls-test-at-point~            | Run the test at point (=C-u=, or outside of one: choose a test of the file) |
+| =T= | ~eglot-trx-gopls-test-package~             | Run the package's tests                                             |
+| =r= | ~eglot-trx-gopls-test-rerun~               | Run the last tests again                                            |
+| =i= | ~eglot-trx-gopls-add-import~               | Import a package, chosen among those the file can import            |
+| =g= | ~eglot-trx-gopls-go-get~                   | =go get= a package (default: the import path at point), adding it to go.mod |
+| =m= | ~eglot-trx-gopls-mod-tidy~                 | =go mod tidy=                                                       |
+| =G= | ~eglot-trx-gopls-generate~                 | =go generate= in the package's directory (=C-u=: and below it)      |
+| =v= | ~eglot-trx-gopls-vulncheck~                | Run govulncheck; vulnerabilities become diagnostics of go.mod (=C-u=: package pattern) |
+| =o= | ~eglot-trx-gopls-toggle-compiler-details~  | Show or hide the compiler's decisions (escapes, inlining, bounds checks) as diagnostics |
+| =l= | ~eglot-trx-gopls-follow-link~              | Visit the link at point (or click it)                               |
+| =w= | ~eglot-trx-gopls-views~                    | gopls's views                                                       |
+| =s= | ~eglot-trx-gopls-stats~                    | gopls's memory and workspace statistics                             |
+| =d= | ~eglot-trx-gopls-debug-server~             | Start gopls's debug web server and browse it                        |
+
+#+begin_src emacs-lisp
+(eglot-trx-enable '(go-mode go-ts-mode)
+  'folding 'selection-range 'code-lens 'diagnostic-docs 'docview
+  'gopls/semantic-tokens 'gopls/inlay-hints 'gopls/code-lens 'gopls/tests
+  'gopls/document-links 'gopls/new-files 'gopls/dialogs 'gopls/commands
+  'gopls/debug)
+(keymap-set eglot-trx-command-map "G" 'eglot-trx-gopls-command-map)
+#+end_src
+
+Of the generic extensions, ~folding~, ~selection-range~, ~code-lens~,
+~diagnostic-docs~ and ~docview~ apply to gopls: its analyzers' diagnostics link
+to their documentation, its lenses (=go mod tidy=, =go generate=, upgrade
+dependencies, run tests...) need no client support beyond ~code-lens~, and the
+documentation view has Go sources (see [[file:../README.org::*Documentation view][Documentation view]]). gopls offers no
+workspace diagnostics or file rename operations, and only offers pull
+diagnostics with its experimental =pullDiagnostics= option, while still pushing
+them, so ~workspace-diagnostics~, ~will-rename~ and ~diagnostic-refresh~ have
+nothing to do.
+
+*Dialogs.* gopls asks the client for input with an experimental protocol
+(=command/resolve=), and only offers some refactorings to clients that can
+ask. With ~gopls/dialogs~:
+- "Add methods to T to implement an interface..." asks which interface,
+  completing with gopls's search of the workspace's interfaces;
+- "Move declaration" asks for the destination file;
+- "Add struct tags" asks which tags (=json,yaml=) and how to name them
+  (=camelCase=, =snake_case=...), and "Remove struct tags" which tags to remove.
+  Without the extension, gopls adds =json= tags in camelCase, and removes all
+  of them.
+gopls checks the answers, and asks again, showing the error, until they are
+valid.
+
+Notes:
+- ~gopls/semantic-tokens~ and ~gopls/dialogs~ send initialization options and
+  capabilities when the server starts: restart a running server
+  (=M-x eglot-reconnect=). ~eglot-trx-gopls-inlay-hints~ and
+  ~eglot-trx-gopls-code-lenses~ are workspace settings: setting them with
+  Customize or ~setopt~ updates running servers. Your own =:gopls= settings in
+  ~eglot-workspace-configuration~ win.
+- The faces are in the customization group ~eglot-trx-gopls~. Format
+  directives get ~eglot-trx-gopls-format~; the modifiers for definitions that
+  shadow an outer variable and for names of pointer, slice, array, map,
+  channel, function and boolean type have empty faces, for you to customize.
+  gopls also has =string=, =number=, =interface= and =struct= modifiers, which
+  are not used: Eglot names faces after tokens, and its faces of these names,
+  for the token types, would paint, say, every variable of string type like a
+  string literal.
+- ~gopls/tests~ and the "run test" lenses run =go test= with
+  ~eglot-trx-gopls-test-flags~ (e.g. =("-v" "-count=1")=), in the test's
+  directory. Set ~eglot-trx-gopls-run-tests-with-compile~ to nil to have gopls
+  run the lenses' tests instead, reporting in messages.
+- gopls is recognized by its name once started, and before that by its
+  command line.

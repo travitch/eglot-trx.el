@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><title>demo package - example.org/demo - Go Packages</title></head>
+<body>
+<main>
+<div class="go-Main-header">
+  <h1 class="UnitHeader-titleHeading" data-test-id="UnitHeader-title">demo</h1>
+  <span class="go-Main-headerDetailItem" data-test-id="UnitHeader-version">Version: v1.2.3</span>
+</div>
+<div class="Documentation-content js-docContent"> <section class="Documentation-overview">
+    <h3 tabindex="-1" id="pkg-overview" class="Documentation-overviewHeader">Overview <a href="#pkg-overview" title="Go to Overview" aria-label="Go to Overview">¶</a></h3>
+<p>Package demo greets people.</p>
+</section>
+  <h3 tabindex="-1" id="pkg-constants" class="Documentation-constantsHeader">Constants <a href="#pkg-constants" title="Go to Constants" aria-label="Go to Constants">¶</a></h3>
+  <section class="Documentation-constants">
+    <div class="Documentation-declaration">
+      <span class="Documentation-declarationLink"><a class="Documentation-source" href="https://example.org/src/demo.go#L5">View Source</a></span>
+      <pre>const (
+<span id="Hello" data-kind="constant">	Hello = &#34;hello&#34; <span class="comment">// the greeting</span>
+</span>)</pre>
+    </div>
+  <p>Greetings.</p>
+  </section>
+  <h3 tabindex="-1" id="pkg-variables" class="Documentation-variablesHeader">Variables <a href="#pkg-variables" title="Go to Variables" aria-label="Go to Variables">¶</a></h3>
+  <section class="Documentation-variables">
+    <div class="Documentation-declaration">
+      <pre><span id="ErrRude" data-kind="variable">var ErrRude = <a href="/errors">errors</a>.<a href="/errors#New">New</a>(&#34;rude&#34;)</span></pre>
+    </div>
+  <p>ErrRude is returned to rude people.</p>
+    <div class="Documentation-declaration">
+      <pre><span id="Count" data-kind="variable">var Count int</span></pre>
+    </div>
+  <p>Count counts greetings.</p>
+  </section>
+  <h3 tabindex="-1" id="pkg-functions" class="Documentation-functionsHeader">Functions <a href="#pkg-functions" title="Go to Functions" aria-label="Go to Functions">¶</a></h3>
+  <section class="Documentation-functions"><div class="Documentation-function">
+    <h4 tabindex="-1" id="Greet" data-kind="function" class="Documentation-functionHeader">
+      <span>func <a class="Documentation-source" href="https://example.org/src/demo.go#L10">Greet</a> <a class="Documentation-idLink" href="#Greet" title="Go to Greet" aria-label="Go to Greet">¶</a></span>
+  <span class="Documentation-sinceVersion"></span>
+</h4>
+    <div class="Documentation-declaration">
+      <pre>func Greet(name <a href="/builtin#string">string</a>) <a href="/builtin#string">string</a></pre>
+    </div>
+  <p>Greet greets name.</p>
+<details tabindex="-1" id="example-Greet" class="Documentation-exampleDetails js-exampleContainer">
+<summary class="Documentation-exampleDetailsHeader">Example <a href="#example-Greet" title="Go to Example" aria-label="Go to Example">¶</a></summary>
+<div class="Documentation-exampleDetailsBody">
+<pre class="Documentation-exampleCode">
+fmt.Println(demo.Greet(&#34;Ann&#34;))
+</pre>
+<pre class="Documentation-exampleOutputContainer js-exampleOutputContainer"><span class="Documentation-exampleOutputLabel">Output:</span>
+<span class="Documentation-exampleOutput">hello Ann
+</span></pre>
+</div>
+<div class="Documentation-exampleButtonsContainer">
+        <p class="Documentation-exampleError" role="alert" aria-atomic="true"></p>
+        <button class="Documentation-exampleRunButton" aria-label="Run Code">Run</button>
+      </div></details>
+  </div></section>
+  <h3 tabindex="-1" id="pkg-types" class="Documentation-typesHeader">Types <a href="#pkg-types" title="Go to Types" aria-label="Go to Types">¶</a></h3>
+  <section class="Documentation-types"><div class="Documentation-type">
+    <h4 tabindex="-1" id="Person" data-kind="type" class="Documentation-typeHeader">
+      <span>type <a class="Documentation-source" href="https://example.org/src/demo.go#L20">Person</a> <a class="Documentation-idLink" href="#Person" title="Go to Person" aria-label="Go to Person">¶</a></span>
+  <span class="Documentation-sinceVersion">
+      <span class="Documentation-sinceVersionLabel">added in</span>
+      <span class="Documentation-sinceVersionVersion">v1.1.0</span>
+  </span>
+</h4>
+    <div class="Documentation-declaration">
+      <pre>type Person struct {
+<span id="Person.Name" data-kind="field">	Name <a href="/builtin#string">string</a></span>
+}</pre>
+    </div>
+  <p>A Person is someone to greet.</p>
+<div class="Documentation-typeFunc">
+    <h4 tabindex="-1" id="NewPerson" data-kind="function" class="Documentation-typeFuncHeader">
+      <span>func <a class="Documentation-source" href="https://example.org/src/demo.go#L25">NewPerson</a> <a class="Documentation-idLink" href="#NewPerson" title="Go to NewPerson" aria-label="Go to NewPerson">¶</a></span>
+</h4>
+    <div class="Documentation-declaration">
+      <pre>func NewPerson(name <a href="/builtin#string">string</a>) *<a href="#Person">Person</a></pre>
+    </div>
+  <p>NewPerson makes a Person.</p>
+  </div>
+<div class="Documentation-typeMethod">
+    <h4 tabindex="-1" id="Person.Hug" data-kind="method" class="Documentation-typeMethodHeader">
+      <span>func (*Person) <a class="Documentation-source" href="https://example.org/src/demo.go#L30">Hug</a> <a class="Documentation-idLink" href="#Person.Hug" title="Go to Person.Hug" aria-label="Go to Person.Hug">¶</a></span>
+</h4>
+    <div class="Documentation-declaration">
+      <pre>func (p *<a href="#Person">Person</a>) Hug()</pre>
+    </div>
+  <p>Hug hugs p.</p>
+  </div>
+  </div></section>
+</div>
+</main>
+</body>
+</html>

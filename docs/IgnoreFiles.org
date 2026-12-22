@@ -1,0 +1,296 @@
+#+TITLE: Ignored directories
+
+Build artifacts, dependencies and caches (=target/=, =node_modules/=,
+=.venv/=...) aren't worth listing, searching, watching or indexing. They're
+usually in =.gitignore=, but not always: a project may not be under version
+control, a build directory may not be ignored yet, or a project root may span
+several repositories, whose =.gitignore= files project.el doesn't read.
+
+eglot-trx computes the directories to ignore from the languages found in a
+project, and applies them in three places, each enabled separately:
+
+| Layer                     | Enabled with                                  | Effect                                                                              |
+|---------------------------+-----------------------------------------------+-------------------------------------------------------------------------------------|
+| project.el                | ~(eglot-trx-ignores-mode 1)~                  | ~project-find-file~, ~project-find-regexp~, ~project-search~, xref searches and Eglot's initial file watches skip them |
+| Eglot                     | the ~ignores~ extension                       | Eglot doesn't watch ignored directories created later; workspace diagnostics of ignored files are dropped |
+| Language servers          | ~rust-analyzer/ignores~, ~jdtls/ignores~, ~gopls/ignores~ | The server's own exclusion setting includes them                       |
+
+#+begin_src emacs-lisp
+(eglot-trx-ignores-mode 1)
+(eglot-trx-enable t 'ignores)
+(eglot-trx-enable '(rust-mode rust-ts-mode) 'rust-analyzer/ignores)
+(eglot-trx-enable '(java-mode java-ts-mode) 'jdtls/ignores)
+(eglot-trx-enable '(go-mode go-ts-mode) 'gopls/ignores)
+#+end_src
+
+The Eglot and server layers don't need ~eglot-trx-ignores-mode~, but without
+it Eglot's initial watches still include the ignored directories.
+
+=M-x eglot-trx-ignores-describe= shows what is ignored in the current project
+and why.
+
+This only governs listing, watching and indexing, not lookups: ~docview~
+still reads package READMEs from =node_modules=, and jumping to a definition in
+an ignored directory works as before.
+
+* How the ignores are computed
+
+Two questions are answered separately:
+
+1. /Where are the project's language roots?/ These are its *subroots*: the
+   project root, plus directories found by the functions of
+   ~eglot-trx-ignores-subroot-functions~ (by default: an explicit list, Git
+   submodules, and a scan for marker files).
+2. /What does each subroot ignore?/ *Rules* map marker files, such as
+   =Cargo.toml=, to patterns relative to the subroot containing them.
+
+So a Rust crate in =services/api/= of a larger project gets
+=./services/api/target/= ignored, without the project root having a
+=Cargo.toml=.
+
+** Rules
+
+A rule is =(MARKERS . PATTERNS)=. The defaults, in
+~eglot-trx-ignores-default-rules~:
+
+| Markers                                                   | Patterns                                                                                     |
+|-----------------------------------------------------------+----------------------------------------------------------------------------------------------|
+| =Cargo.toml=                                              | =./target/=                                                                                  |
+| =package.json=                                            | =node_modules/= =./dist/= =./coverage/= =.next/= =.nuxt/= =.turbo/= =.parcel-cache/= =.svelte-kit/= |
+| =pyproject.toml= =setup.py= =setup.cfg= =requirements.txt= | =__pycache__/= =.venv/= =./venv/= =.tox/= =.nox/= =.mypy_cache/= =.pytest_cache/= =.ruff_cache/= =.hypothesis/= =*.egg-info/= =./build/= =./dist/= |
+| =pom.xml= =build.gradle(.kts)= =settings.gradle(.kts)= =build.sbt= | =./target/= =./build/= =.gradle/=                                                  |
+| =go.mod=                                                  | =./vendor/=                                                                                  |
+| =CMakeLists.txt= =meson.build= =compile_commands.json=     | =./build/= =cmake-build-*/= =.cache/clangd/=                                                 |
+| =dune-project= =dune=                                     | =./_build/=                                                                                  |
+| =mix.exs=                                                 | =./_build/= =./deps/=                                                                        |
+| =*.cabal=                                                 | =./dist-newstyle/= =.stack-work/=                                                            |
+| =stack.yaml=                                              | =.stack-work/=                                                                               |
+
+Patterns use the syntax of ~project-ignores~:
+
+- =./target/= is anchored: the =target= directory of the subroot only. It is
+  re-anchored at the project root as =./services/api/target/=.
+- =node_modules/= isn't anchored: it matches at any depth, anywhere in the
+  project, once any subroot's rule gives it.
+- A trailing =/= matches directories only.
+- =*= and =?= don't match =/=; =**= matches any number of directories.
+
+Generic names such as =build= and =dist= are anchored, so =src/build/= in a
+Python package isn't ignored by mistake.
+
+MARKERS is a file name glob, a predicate taking the directory, a list of
+these (any of which matches), or =t=. A =t= rule applies to every subroot,
+but doesn't make a directory a subroot.
+
+** Customizing the rules
+
+Add rules to ~eglot-trx-ignores-rules~, rather than changing the defaults,
+so you still get the defaults of later versions:
+
+#+begin_src emacs-lisp
+;; Another language.
+(add-to-list 'eglot-trx-ignores-rules '("build.zig" "./zig-out/" ".zig-cache/"))
+;; Keep a Python project's real build/ package.
+(add-to-list 'eglot-trx-ignores-rules '("pyproject.toml" "!./build/"))
+;; Never ignore dist/ directories.
+(add-to-list 'eglot-trx-ignores-rules '(t "!./dist/"))
+#+end_src
+
+=!PAT= removes =PAT= where its rule applies. It cancels a pattern ignoring the
+same directory however it was written: =(t "!./lib/build/")= at the root
+cancels =./build/= from a rule in =lib/=.
+
+Patterns may also be computed. A function in place of the patterns, or in
+their list, takes the subroot and returns patterns:
+
+#+begin_src emacs-lisp
+(defun my/cargo-target-dir (dir)
+  "Cargo's target directory, if .cargo/config.toml moves it (relative to DIR)."
+  (with-temp-buffer
+    (when (ignore-errors
+            (insert-file-contents (expand-file-name ".cargo/config.toml" dir)))
+      (when (re-search-forward "^target-dir *= *\"\\(.*\\)\"" nil t)
+        (list (concat "./" (file-name-as-directory (match-string 1))))))))
+
+(add-to-list 'eglot-trx-ignores-rules '("Cargo.toml" . my/cargo-target-dir))
+#+end_src
+
+** Per project
+
+These can be set in a project's =.dir-locals.el= (they're safe local
+variables):
+
+| Variable                        | Value                                                                                 |
+|---------------------------------+---------------------------------------------------------------------------------------|
+| ~eglot-trx-ignores-extra~       | More patterns, relative to the project root; =!PAT= removes one the rules give        |
+| ~eglot-trx-ignores-subroots~    | Directories to treat as subroots, as globs relative to the root (=services/*/=)        |
+| ~eglot-trx-ignores-scan-depth~  | How deep to scan for markers (default 2, 0 to disable)                                |
+| ~project-vc-ignores~            | project.el's own variable: also used, and added to the rules' patterns rather than replacing them |
+
+#+begin_src emacs-lisp
+((nil . ((eglot-trx-ignores-subroots . ("frontend/" "services/*/"))
+         (eglot-trx-ignores-extra . ("./scratch/" "!./docs/build/")))))
+#+end_src
+
+** Finding subroots
+
+~eglot-trx-ignores-subroot-functions~ lists functions taking the project and
+returning directories; their results are merged:
+
+- ~eglot-trx-ignores-subroots-root~: the project root.
+- ~eglot-trx-ignores-subroots-explicit~: the directories in
+  ~eglot-trx-ignores-subroots~.
+- ~eglot-trx-ignores-subroots-submodules~: the paths in =.gitmodules=.
+- ~eglot-trx-ignores-subroots-scan~: directories down to
+  ~eglot-trx-ignores-scan-depth~ levels below the root containing a marker of
+  a rule (other than =t= rules) or a repository (=.git=, =.hg=...). It works
+  top-down and doesn't enter:
+  - directories whose name starts with a dot;
+  - directories already ignored by the subroots above them. For example, the
+    =package.json= files under =node_modules/= don't turn packages into
+    subroots.
+
+Add your own function to the list if your project's parts can be computed
+(read from a manifest, say). A custom project backend that knows its parts
+can instead specialize the generic function ~eglot-trx-ignores-subroots~,
+which calls these functions by default:
+
+#+begin_src emacs-lisp
+(cl-defmethod eglot-trx-ignores-subroots ((project (head my-workspace)))
+  (cons (project-root project) (my-workspace-repositories project)))
+#+end_src
+
+** Nested repositories
+
+A subroot holding a repository other than the project's own also contributes
+its ignore file (=.gitignore=...). The project root's own ignore file is left
+to project.el, which already applies it when listing files with Git or
+Mercurial.
+
+The patterns of a nested ignore file that aren't anchored (=*.log=,
+=build/=) apply to the whole project, like those of rules. Cancel any that
+are too broad with =!PAT= in ~eglot-trx-ignores-extra~.
+
+** Caching
+
+The ignores of a project are computed once per
+~eglot-trx-ignores-cache-timeout~ (60 seconds), or when the rules change.
+=M-x eglot-trx-ignores-refresh= forgets them at once, after cloning a
+repository into the project or changing =.dir-locals.el=. It also clears
+project.el's cache of dir-local variables, and sends language servers their
+updated settings.
+
+* The project.el integration
+
+project.el has two ways of ignoring files, and neither uses the other:
+
+| Path                                    | Used by                                                                                    | Ignores read from |
+|-----------------------------------------+--------------------------------------------------------------------------------------------+-------------------|
+| ~project-files~ of a VC project         | Eglot's file watches, ~project-find-file~, ~project-find-regexp~, ~project-search~...      | ~project-vc-ignores~ only, through the internal ~project--value-in-dir~ |
+| The generic function ~project-ignores~  | xref's searches; the default ~project-files~, used by other backends                       | Its methods       |
+
+So a method of ~project-ignores~ alone wouldn't change what VC projects list,
+which is the common case and what Eglot uses. Setting ~project-vc-ignores~
+globally wouldn't work either: a project setting it in =.dir-locals.el=
+replaces the global value, losing all the rules.
+
+~eglot-trx-ignores-mode~ therefore adds the ignores at two points:
+
+1. *VC listings.* An =:around= method of ~project-files~ for VC projects notes
+   the project being listed. Around advice of ~project--value-in-dir~ then
+   adds the project's ignores to the value of ~project-vc-ignores~, whether
+   that value is global or dir-local. project.el passes the result to
+   =git ls-files= or =hg files= as exclusions, so ignored files aren't even
+   listed. For a directory not under version control, the result goes to
+   =find= instead. This also covers a root found through
+   ~project-vc-extra-root-markers~ that has no repository of its own.
+2. *Everything else.* An =:around= method of ~project-ignores~, for all
+   projects, adds the ignores relative to the directory asked about.
+
+Anchored patterns are given relative to the directory they are used from:
+
+- =find= and Mercurial take them relative to the directory being listed. This
+  may be a subdirectory, which Eglot lists for a watcher with a base path.
+- Git takes them relative to the top of its work tree
+  (=:(exclude,glob,top)=), which may be above the project root.
+
+Patterns anchored outside the directory are left out.
+
+~project--value-in-dir~ is internal to project.el. The unit test
+~eglot-trx-ignores-test-project-files-git~ fails if project.el stops reading
+~project-vc-ignores~ through it. A public hook in project.el, used by both
+paths, would remove the need for the advice.
+
+Turning the mode off removes the advice. The methods stay defined, but do
+nothing while the mode is off.
+
+*Limitation:* project.el lists Git submodules with separate =git ls-files=
+runs, which take patterns relative to the submodule. An anchored pattern
+inside a submodule (=./sub/target/=) therefore doesn't apply to the
+submodule's own listing, though patterns that aren't anchored do. A
+submodule's own =.gitignore= normally covers its build directories.
+
+* The ~ignores~ extension
+
+When a server registers file watchers (=workspace/didChangeWatchedFiles=),
+Eglot watches the directories of the files ~project-files~ lists, which
+~eglot-trx-ignores-mode~ already filters. Two gaps remain:
+
+- When a directory is created later, Eglot watches it if its name matches
+  one of the server's globs. A server watching =**/*= would then watch a new
+  =node_modules/= and everything created under it.
+- For a base path outside the project root, Eglot lists directories with
+  =find=, which knows nothing of the ignores.
+
+While Eglot sets up a server's watches (~eglot--watch-globs~), the extension
+records the callbacks Eglot gives ~file-notify-add-watch~. Advice of
+~file-notify-add-watch~ then, for those callbacks only:
+
+- declines to watch ignored directories, at setup time or later;
+- drops events about ignored files, so the server isn't notified of them. A
+  rename between an ignored file and a watched one is passed on as a
+  deletion or a creation.
+
+Here the project root's own =.gitignore= counts too, besides the rules.
+
+It also drops the workspace diagnostics (~workspace-diagnostics~) of ignored
+files.
+
+Watches already set up aren't changed when the ignores change. Reconnect
+(=M-x eglot-reconnect=) to set them up again.
+
+* Language servers
+
+| Extension               | Setting                    | Translation                                                                                          |
+|-------------------------+----------------------------+------------------------------------------------------------------------------------------------------|
+| ~rust-analyzer/ignores~ | =files.excludeDirs=        | Paths relative to the root. rust-analyzer takes no globs, so only anchored patterns without wildcards are used. |
+| ~jdtls/ignores~         | =java.import.exclusions=   | jdtls's defaults (setting the value replaces them), plus anchored patterns as absolute globs (=/p/a/target/**=) and others as =**/node_modules/**=. |
+| ~gopls/ignores~         | =directoryFilters=         | gopls's default =-**/node_modules=, plus =-a/target= and =-**/node_modules=. gopls has no =*= in names and doesn't filter files, so such patterns are left out. |
+
+rust-analyzer and jdtls get the setting at startup, in their initialization
+options, and all three with the workspace configuration. A value you set yourself in
+~eglot-workspace-configuration~ wins over the extension's value, which is
+then not used at all, since lists aren't merged.
+
+Other servers have no extension:
+
+- ty already skips the usual Python directories (=.venv=, caches, build
+  outputs). Through LSP it only accepts exclusions in its inline
+  =configuration= option, which could override the project's own
+  =pyproject.toml= settings.
+- zuban, the TypeScript server and clangd take what to check from the
+  project's configuration (mypy settings, =tsconfig.json=,
+  =compile_commands.json=). Their file watches are still covered by the
+  ~ignores~ extension.
+
+* For extension writers
+
+| Function                                | Returns                                                                       |
+|-----------------------------------------+-------------------------------------------------------------------------------|
+| ~eglot-trx-ignores-for~ =PROJECT &optional DIR= | Patterns in the format of ~project-ignores~, relative to =DIR= (the root by default) |
+| ~eglot-trx-ignores-entries~ =PROJECT=   | =(ANCHOR . GLOB)= pairs: =ANCHOR= an absolute directory, or nil for anywhere   |
+| ~eglot-trx-ignores-ignored-p~ =PROJECT FILE= | Non-nil if the absolute =FILE= is ignored (directory names end in =/=)  |
+| ~eglot-trx-ignores-server-patterns~ =SERVER= | =(ANCHORED . GLOB)= pairs relative to the root of =SERVER='s project, for translating to a server setting |
+| ~eglot-trx-ignores-server-ignored-p~ =SERVER FILE= | Like ~eglot-trx-ignores-ignored-p~, if the ~ignores~ extension is enabled for =SERVER= |
+
+~eglot-trx-ignores-refresh-hook~ runs after =M-x eglot-trx-ignores-refresh=.

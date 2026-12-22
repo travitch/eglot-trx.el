@@ -50,6 +50,9 @@
 ;; fails to load).  The server must be restarted for this to take
 ;; effect.
 ;;
+;; `rust-analyzer/ignores' excludes the directories eglot-trx-ignores
+;; ignores (see docs/IgnoreFiles.org) with files.excludeDirs.
+;;
 ;; The commands are in `eglot-trx-rust-analyzer-command-map'.
 
 ;;; Code:
@@ -59,6 +62,7 @@
 (require 'eglot)
 (require 'xref)
 (require 'eglot-trx)
+(require 'eglot-trx-ignores-eglot)
 
 (defgroup eglot-trx-rust-analyzer nil
   "Extensions of eglot-trx for rust-analyzer."
@@ -712,6 +716,30 @@ Added to `eglot-mode-line-format' in buffers where the
       '(:experimental (:serverStatusNotification t))))
   :enable #'eglot-trx-rust-analyzer--status-enable
   :disable #'eglot-trx-rust-analyzer--status-disable)
+
+;;;; rust-analyzer/ignores
+
+(defun eglot-trx-rust-analyzer--exclude-dirs (server)
+  "Return the directories rust-analyzer SERVER should exclude, a vector.
+They are those ignored by eglot-trx-ignores in its project, relative
+to the root, for files.excludeDirs.  rust-analyzer takes no globs, so
+only the patterns naming a fixed directory are used."
+  (vconcat
+   (cl-loop for (anchored . glob) in (eglot-trx-ignores-server-patterns server)
+            when (and anchored (not (string-match-p "[*?[]" glob)))
+            collect (string-trim-right glob "/+"))))
+
+(eglot-trx-define-extension rust-analyzer/ignores
+  "Exclude the ignored directories from rust-analyzer (files.excludeDirs)."
+  :servers '("rust-analyzer")
+  :init-options
+  (lambda (server)
+    (when (eglot-trx-rust-analyzer--server-p server)
+      `(:files (:excludeDirs ,(eglot-trx-rust-analyzer--exclude-dirs server)))))
+  :workspace-configuration
+  (lambda (server)
+    `(:rust-analyzer
+      (:files (:excludeDirs ,(eglot-trx-rust-analyzer--exclude-dirs server))))))
 
 ;;;; Keymap
 

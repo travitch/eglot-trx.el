@@ -53,6 +53,9 @@
 ;;
 ;; `gopls/debug' shows gopls's views, statistics and debug server.
 ;;
+;; `gopls/ignores' adds the directories eglot-trx-ignores ignores (see
+;; docs/IgnoreFiles.org) to directoryFilters.
+;;
 ;; The commands are in `eglot-trx-gopls-command-map'.
 
 ;;; Code:
@@ -63,6 +66,7 @@
 (require 'eglot)
 (require 'jsonrpc)
 (require 'eglot-trx)
+(require 'eglot-trx-ignores-eglot)
 
 (defgroup eglot-trx-gopls nil
   "Extensions of eglot-trx for gopls."
@@ -1019,6 +1023,34 @@ It shows gopls's caches, sessions, memory and RPC traces."
   "Show gopls's views, statistics and debug server."
   :servers eglot-trx-gopls--server-names
   :capability '(:executeCommandProvider))
+
+;;;; gopls/ignores
+
+(defun eglot-trx-gopls--directory-filters (server)
+  "Return directoryFilters for gopls SERVER, a vector.
+gopls's default, and the directories ignored by eglot-trx-ignores in
+its project.  gopls only knows the glob **, so patterns with other
+wildcards, and those matching files, are left out."
+  (vconcat
+   (delete-dups
+    (cons "-**/node_modules"
+          (cl-loop for (anchored . glob)
+                   in (eglot-trx-ignores-server-patterns server)
+                   for dir = (string-trim-right glob "/+")
+                   when (and (string-suffix-p "/" glob)
+                             (not (string-match-p "[?[]" dir))
+                             (cl-every (lambda (c)
+                                         (or (equal c "**")
+                                             (not (string-search "*" c))))
+                                       (split-string dir "/")))
+                   collect (concat "-" (if anchored "" "**/") dir))))))
+
+(eglot-trx-define-extension gopls/ignores
+  "Exclude the ignored directories from gopls (directoryFilters)."
+  :servers eglot-trx-gopls--server-names
+  :workspace-configuration
+  (lambda (server)
+    `(:gopls (:directoryFilters ,(eglot-trx-gopls--directory-filters server)))))
 
 ;;;; Keymap
 

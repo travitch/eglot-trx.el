@@ -862,5 +862,6 @@ Not bound by default; bind it to a prefix, e.g.
 (require 'eglot-trx-diagnostics)
 (require 'eglot-trx-code-lens)
 (require 'eglot-trx-docview)
+(require 'eglot-trx-ignores-eglot)
 
 ;;; eglot-trx.el ends here

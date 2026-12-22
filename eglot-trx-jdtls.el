@@ -61,6 +61,9 @@
 ;; buffer's settings, so code that jdtls generates is indented like
 ;; the rest of the file.
 ;;
+;; `jdtls/ignores' adds the directories eglot-trx-ignores ignores (see
+;; docs/IgnoreFiles.org) to java.import.exclusions.
+;;
 ;; `eglot-trx-jdtls-contact' builds the command starting jdtls, for
 ;; `eglot-server-programs': it finds a Lombok jar, adds JVM arguments
 ;; and passes the bundles (e.g. java-debug) that exist.
@@ -76,6 +79,7 @@
 (require 'url-util)
 (require 'xref)
 (require 'eglot-trx)
+(require 'eglot-trx-ignores-eglot)
 
 (defgroup eglot-trx-jdtls nil
   "Extensions of eglot-trx for the Eclipse JDT language server."
@@ -1283,6 +1287,44 @@ buffer visiting PATH.  For `eglot-trx-add-configuration-handler'."
 (eglot-trx-define-extension jdtls/format-settings
   "Tell jdtls the buffer's indentation (java.format.tabSize, insertSpaces)."
   :servers eglot-trx-jdtls--server-names)
+
+;;;; jdtls/ignores
+
+(defconst eglot-trx-jdtls--default-import-exclusions
+  '("**/node_modules/**" "**/.metadata/**" "**/archetype-resources/**"
+    "**/META-INF/maven/**")
+  "The value of java.import.exclusions jdtls uses when it is not set.")
+
+(defun eglot-trx-jdtls--import-exclusions (server)
+  "Return java.import.exclusions for jdtls SERVER, a vector of globs.
+jdtls's defaults, and the patterns ignored by eglot-trx-ignores in its
+project: those anchored in the project as absolute globs, the others
+under any directory."
+  (let ((root (file-name-as-directory
+               (expand-file-name (project-root (eglot--project server))))))
+    (vconcat
+     (delete-dups
+      (append eglot-trx-jdtls--default-import-exclusions
+              (cl-loop for (anchored . glob)
+                       in (eglot-trx-ignores-server-patterns server)
+                       collect (concat (if anchored root "**/")
+                                       glob
+                                       (and (string-suffix-p "/" glob)
+                                            "**"))))))))
+
+(eglot-trx-define-extension jdtls/ignores
+  "Exclude the ignored directories from jdtls's imports (java.import.exclusions)."
+  :servers eglot-trx-jdtls--server-names
+  :init-options
+  (lambda (server)
+    (when (eglot-trx-jdtls--server-p server)
+      `(:settings
+        (:java (:import (:exclusions
+                         ,(eglot-trx-jdtls--import-exclusions server)))))))
+  :workspace-configuration
+  (lambda (server)
+    `(:java (:import (:exclusions
+                      ,(eglot-trx-jdtls--import-exclusions server))))))
 
 ;;;; Starting jdtls
 

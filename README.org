@@ -21,6 +21,8 @@ Requires Emacs 31.1 and Eglot 1.24 or later.
   :ensure (:host github :repo "travitch/eglot-trx.el")
   :after eglot
   :config
+  (eglot-trx-ignores-mode 1)           ; project.el skips build/dependency directories
+  (eglot-trx-enable t 'ignores)        ; so do Eglot's file watches, in every mode
   (eglot-trx-enable 'python-base-mode   ; covers python-mode and python-ts-mode
     'folding 'selection-range 'will-rename
     'workspace-diagnostics 'diagnostic-docs 'docview
@@ -32,21 +34,28 @@ Requires Emacs 31.1 and Eglot 1.24 or later.
   (eglot-trx-enable '(rust-mode rust-ts-mode)
     'folding 'selection-range 'will-rename 'diagnostic-refresh 'code-lens 'docview
     'rust-analyzer/code-lens 'rust-analyzer/semantic-tokens 'rust-analyzer/commands
-    'rust-analyzer/debug 'rust-analyzer/runnables 'rust-analyzer/server-status)
+    'rust-analyzer/debug 'rust-analyzer/runnables 'rust-analyzer/server-status
+    'rust-analyzer/ignores)
   (eglot-trx-enable '(java-mode java-ts-mode)
     'folding 'selection-range 'will-rename 'code-lens
     'jdtls/semantic-tokens 'jdtls/class-files 'jdtls/code-lens 'jdtls/prompts
-    'jdtls/status 'jdtls/commands 'jdtls/format-settings)
+    'jdtls/status 'jdtls/commands 'jdtls/format-settings 'jdtls/ignores)
   (eglot-trx-enable '(typescript-ts-base-mode js-base-mode)
     'folding 'selection-range 'will-rename 'diagnostic-refresh 'code-lens
     'typescript/source-actions 'typescript/source-definition
     'typescript/project-info 'typescript/code-lens 'typescript/inlay-hints
     'typescript/format-settings 'typescript/auto-close-tags)
+  (eglot-trx-enable '(go-mode go-ts-mode)
+    'folding 'selection-range 'code-lens 'diagnostic-docs 'docview
+    'gopls/semantic-tokens 'gopls/inlay-hints 'gopls/code-lens 'gopls/tests
+    'gopls/document-links 'gopls/new-files 'gopls/dialogs 'gopls/commands
+    'gopls/debug 'gopls/ignores)
   (keymap-set eglot-mode-map "C-c e t" 'eglot-trx-command-map)
   (keymap-set eglot-trx-command-map "R" 'eglot-trx-rust-analyzer-command-map)
   (keymap-set eglot-trx-command-map "J" 'eglot-trx-jdtls-command-map)
   (keymap-set eglot-trx-command-map "T" 'eglot-trx-typescript-command-map)
-  (keymap-set eglot-trx-command-map "C" 'eglot-trx-clangd-command-map))
+  (keymap-set eglot-trx-command-map "C" 'eglot-trx-clangd-command-map)
+  (keymap-set eglot-trx-command-map "G" 'eglot-trx-gopls-command-map))
 #+end_src
 
 ~eglot-trx-enable~ takes a major mode, a list of them, or ~t~ (every mode),
@@ -67,6 +76,7 @@ and why the others aren't.
 | ~diagnostic-refresh~    | =workspace/diagnostic/refresh=                |                                                                     |
 | ~code-lens~             | =textDocument/codeLens=                       | Click a lens or its marker, or ~eglot-trx-code-lens-execute~        |
 | ~docview~               | Hover, definition, and more                   | ~eglot-trx-docview-toggle~; see [[*Documentation view][Documentation view]]                |
+| ~ignores~               | =workspace/didChangeWatchedFiles=             | See [[*Ignored directories][Ignored directories]]                                          |
 
 Folding ranges and code lenses are requested asynchronously after each change
 Eglot sends the server.
@@ -275,6 +285,22 @@ subject. ~eglot-trx-docview-fetch~, ~eglot-trx-docview-render-html~ and
 ~eglot-trx-docview-anchor-block~ help with web documentation, and
 =eglot-trx-cache.el= provides in-memory or SQLite caches
 (~eglot-trx-cache-create~, ~-get~, ~-put~, ~-remove~, ~-purge~, ~-clear~).
+
+* Ignored directories
+
+eglot-trx can skip build artifacts, dependencies and caches (=target/=,
+=node_modules/=, =.venv/=...), finding them from the marker files of each
+language (=Cargo.toml=, =package.json=...) anywhere in the project, nested
+repositories included:
+
+#+begin_src emacs-lisp
+(eglot-trx-ignores-mode 1)                ; project.el skips them
+(eglot-trx-enable t 'ignores)             ; and so do Eglot's file watches
+(eglot-trx-enable '(rust-mode rust-ts-mode) 'rust-analyzer/ignores) ; and the server
+#+end_src
+
+=M-x eglot-trx-ignores-describe= shows what is ignored and why. See
+[[file:docs/IgnoreFiles.org][docs/IgnoreFiles.org]] for the rules, how to extend them, and how this works.
 
 * Language-specific extensions
 

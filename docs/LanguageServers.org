@@ -59,6 +59,7 @@ are not updated when a file it imports changes.
 | ~rust-analyzer/runnables~       | ~eglot-trx-rust-analyzer-run~ runs the test, binary or check at point with ~compile~.                   |
 | ~rust-analyzer/code-lens~       | "Run Test(s)" and "N implementations" lenses, and the client commands they run (use with ~code-lens~). |
 | ~rust-analyzer/server-status~   | Shows in the mode line when rust-analyzer is busy (=ra:busy=) or unhealthy (=ra:warning=, =ra:error=). |
+| ~rust-analyzer/ignores~         | Excludes the directories eglot-trx ignores (=files.excludeDirs=); see [[file:IgnoreFiles.org][IgnoreFiles.org]].        |
 
 The commands are in ~eglot-trx-rust-analyzer-command-map~:
 
@@ -118,6 +119,7 @@ For the Eclipse JDT language server.
 | ~jdtls/status~          | Shows in the mode line while jdtls starts (=jdtls:45%=) or when it has a problem (=jdtls:error=, =jdtls:warning=). |
 | ~jdtls/commands~        | Build the workspace, reload the build configuration, copy the classpath, go to the super implementation, project info. |
 | ~jdtls/format-settings~ | Tells jdtls the buffer's indentation, so code it generates is indented like the rest of the file.             |
+| ~jdtls/ignores~         | Adds the directories eglot-trx ignores to =java.import.exclusions=; see [[file:IgnoreFiles.org][IgnoreFiles.org]].               |
 
 ~jdtls/prompts~ adds these code actions, asking with the minibuffer:
 - Generate constructors, =hashCode()= and =equals()=, =toString()=, delegate
@@ -368,6 +370,7 @@ For [[https://go.dev/gopls][gopls]], the Go language server (tested with gopls 0
 | ~gopls/dialogs~          | Asks, in the minibuffer, the questions of the refactorings that need input (see below).                    |
 | ~gopls/commands~         | Add an import; go get, go mod tidy, go generate, govulncheck; toggle compiler optimization details.         |
 | ~gopls/debug~            | Shows gopls's views (the builds it knows), its memory and workspace statistics, and its debug web server.   |
+| ~gopls/ignores~          | Adds the directories eglot-trx ignores to =directoryFilters=; see [[file:IgnoreFiles.org][IgnoreFiles.org]].                  |
 
 The commands are in ~eglot-trx-gopls-command-map~:
 

@@ -69,10 +69,14 @@
                   (plist-get d :message))
             `((eglot-lsp-diag . ,d)))))
 
+(declare-function eglot-trx-ignores-server-ignored-p "eglot-trx-ignores-eglot"
+                  (server file))
+
 (defun eglot-trx-diagnostics--store (server reports)
   "Store workspace diagnostic REPORTS from SERVER for Flymake.
 Diagnostics for files visited in a buffer managed by SERVER are left
-to Eglot.  Return the number of diagnostics stored."
+to Eglot, and those for files the `ignores' extension ignores are
+dropped.  Return the number of diagnostics stored."
   (let ((old (cl-remove-if-not
               (lambda (e) (eglot-trx-diagnostics--server-key-p (car e) server))
               flymake-list-only-diagnostics))
@@ -81,7 +85,9 @@ to Eglot.  Return the number of diagnostics stored."
     (cl-loop
      for report across reports
      for path = (expand-file-name (eglot-uri-to-path (plist-get report :uri)))
-     unless (eglot--find-buffer-visiting server path)
+     unless (or (eglot--find-buffer-visiting server path)
+                (and (fboundp 'eglot-trx-ignores-server-ignored-p)
+                     (eglot-trx-ignores-server-ignored-p server path)))
      do (pcase (plist-get report :kind)
           ("full"
            (let ((diags (plist-get report :items)))

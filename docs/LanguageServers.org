@@ -443,3 +443,51 @@ Notes:
   run the lenses' tests instead, reporting in messages.
 - gopls is recognized by its name once started, and before that by its
   command line.
+
+* stratalsp
+
+For [[https://github.com/strata-org/Strata][Strata]] Core files (=.core.st=), with the =stratalsp= language server
+(StrataLSP). Everything it offers over LSP is standard, and Eglot uses it on its
+own: hover, definitions, type definitions, references, highlights, the outline,
+the call hierarchy (=M-x eglot-show-call-hierarchy=), pushed and pulled
+diagnostics, and semantic tokens (only standard types and modifiers). It has no
+code actions, completion, formatting, rename, folding or selection ranges, so
+none of the generic extensions apply.
+
+| Extension            | Effect                                                                                         |
+|----------------------+------------------------------------------------------------------------------------------------|
+| ~stratalsp/heap-api~ | Tells the server whether to elaborate Core's opt-in heap API (~eglot-trx-stratalsp-heap-api~). |
+| ~stratalsp/debug~    | Shows the server's analysis of the buffer, and the DDM elaboration trees it is built from.    |
+
+The commands are in ~eglot-trx-stratalsp-command-map~:
+
+| Key | Command                          |                                                                         |
+|-----+----------------------------------+-------------------------------------------------------------------------|
+| =d= | ~eglot-trx-stratalsp-dump~       | Diagnostics, symbols (definitions, types), expression types, outline, calls |
+| =t= | ~eglot-trx-stratalsp-dump-trees~ | The DDM elaboration trees of the file's commands                        |
+
+#+begin_src emacs-lisp
+(add-to-list 'eglot-server-programs '(core-st-mode . ("stratalsp")))
+(eglot-trx-enable 'core-st-mode 'stratalsp/heap-api 'stratalsp/debug)
+(keymap-set eglot-trx-command-map "S" 'eglot-trx-stratalsp-command-map)
+#+end_src
+
+~core-st-mode~ is in Strata's =editors/emacs= directory.
+
+Notes:
+- ~eglot-trx-stratalsp-heap-api~ is ~auto~ by default, which sends nothing: the
+  server then enables the heap API for files that mention its types (=Heap=,
+  =Ref=, =Field=, =FieldId=, =Tag=, =Locs=) or their operations. ~t~ always
+  enables it, like the =--heap-api= option of the =strata= command, and ~nil~
+  never does. It is sent as the =heapApi= initialization option, so restart a
+  running server (=M-x eglot-reconnect=); a =:heapApi= of your own in
+  =:initializationOptions= wins.
+- The dumps run =stratalsp --dump= and =--dump-trees= (the executable the server
+  runs) on the buffer's text, unsaved changes included. Their positions are
+  buttons to the source, =g= runs them again, and point starts on the entry of
+  point in the source: the symbol at point, or the innermost tree node starting
+  before it. Sections and subtrees can be folded with ~outline-minor-mode~. The
+  command line decides on the heap API by itself, whatever
+  ~eglot-trx-stratalsp-heap-api~ says.
+- stratalsp is recognized by its name once started, and before that by its
+  command line.

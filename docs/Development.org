@@ -89,11 +89,11 @@ make test-integration  # against real servers (skipped if not installed)
 #+end_src
 
 The integration tests run against ty, zuban, rust-analyzer, jdtls,
-TypeScript's native server, clangd and gopls, found on =PATH= or in the
+TypeScript's native server, clangd, gopls and stratalsp, found on =PATH= or in the
 environment variables =EGLOT_TRX_TY=, =EGLOT_TRX_ZUBAN=,
 =EGLOT_TRX_RUST_ANALYZER=, =EGLOT_TRX_JDTLS=, =EGLOT_TRX_TSC= (=tsc= of
 TypeScript 7 or later; an older =tsc= is skipped, as are the TypeScript tests
 without the TypeScript and TSX tree-sitter grammars), =EGLOT_TRX_CLANGD= (the
 clangd tests need a C++ standard library too) and =EGLOT_TRX_GOPLS= (the gopls
 tests need the go command, and ~go-ts-mode~ with the Go grammar or
-~go-mode~).
+~go-mode~) and =EGLOT_TRX_STRATALSP=.

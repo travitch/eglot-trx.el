@@ -50,12 +50,14 @@ Requires Emacs 31.1 and Eglot 1.24 or later.
     'gopls/semantic-tokens 'gopls/inlay-hints 'gopls/code-lens 'gopls/tests
     'gopls/document-links 'gopls/new-files 'gopls/dialogs 'gopls/commands
     'gopls/debug 'gopls/ignores)
+  (eglot-trx-enable 'core-st-mode 'stratalsp/heap-api 'stratalsp/debug)
   (keymap-set eglot-mode-map "C-c e t" 'eglot-trx-command-map)
   (keymap-set eglot-trx-command-map "R" 'eglot-trx-rust-analyzer-command-map)
   (keymap-set eglot-trx-command-map "J" 'eglot-trx-jdtls-command-map)
   (keymap-set eglot-trx-command-map "T" 'eglot-trx-typescript-command-map)
   (keymap-set eglot-trx-command-map "C" 'eglot-trx-clangd-command-map)
-  (keymap-set eglot-trx-command-map "G" 'eglot-trx-gopls-command-map))
+  (keymap-set eglot-trx-command-map "G" 'eglot-trx-gopls-command-map)
+  (keymap-set eglot-trx-command-map "S" 'eglot-trx-stratalsp-command-map))
 #+end_src
 
 ~eglot-trx-enable~ takes a major mode, a list of them, or ~t~ (every mode),
@@ -306,7 +308,7 @@ repositories included:
 
 Their names are prefixed with the server name, and they are defined in
 =eglot-trx-SERVER.el=, which is loaded on demand. Extensions exist for ty,
-zuban, rust-analyzer, jdtls, the TypeScript 7 server, clangd and gopls; see
+zuban, rust-analyzer, jdtls, the TypeScript 7 server, clangd, gopls and stratalsp (Strata Core); see
 [[file:docs/LanguageServers.org][docs/LanguageServers.org]] for what each provides and how to set it up.
 
 * Writing extensions and development

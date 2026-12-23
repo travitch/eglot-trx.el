@@ -194,6 +194,83 @@ name ending in / is a directory.  The ignores' cache is emptied and
       (setq eglot-trx-ignores-rules '(("Cargo.toml" "./out/")))
       (should (member "./b/out/" (eglot-trx-ignores-for pr))))))
 
+(ert-deftest eglot-trx-ignores-test-stale-while-recomputing ()
+  "Expired ignores are still used, and computed again later."
+  (eglot-trx-ignores-test--with-tree dir '(".project" "a/Cargo.toml")
+    (let* ((pr (project-current nil dir))
+           (root (eglot-trx-ignores--root pr))
+           (eglot-trx-ignores--recompute-timers (make-hash-table :test #'equal))
+           (eglot-trx-ignores-refresh-hook nil)
+           (refreshed 0)
+           (computed 0))
+      (add-hook 'eglot-trx-ignores-refresh-hook (lambda () (cl-incf refreshed)))
+      (advice-add 'eglot-trx-ignores--compute :before
+                  (lambda (&rest _) (cl-incf computed))
+                  '((name . eglot-trx-ignores-test)))
+      (unwind-protect
+          (progn
+            (should (member "./a/target/" (eglot-trx-ignores-for pr)))
+            (should (= computed 1))
+            (make-directory (expand-file-name "b" dir))
+            (with-temp-file (expand-file-name "b/Cargo.toml" dir))
+            ;; Expired: the old ignores, and a recomputation pending.
+            (setf (eglot-trx-ignores--resolution-time
+                   (gethash root eglot-trx-ignores--cache))
+                  0)
+            (should-not (member "./b/target/" (eglot-trx-ignores-for pr)))
+            (should-not (member "./b/target/" (eglot-trx-ignores-for pr)))
+            (should (= computed 1))
+            (should (= (hash-table-count eglot-trx-ignores--recompute-timers) 1))
+            (let ((timer (gethash root eglot-trx-ignores--recompute-timers)))
+              (should (timerp timer))
+              ;; Run it now.
+              (cancel-timer timer)
+              (funcall (timer--function timer)))
+            (should (= computed 2))
+            (should (= refreshed 1))
+            (should (zerop (hash-table-count
+                            eglot-trx-ignores--recompute-timers)))
+            (should (member "./b/target/" (eglot-trx-ignores-for pr)))
+            ;; Computing the same ignores again runs no hook.
+            (eglot-trx-ignores--recompute pr)
+            (should (= computed 3))
+            (should (= refreshed 1))
+            ;; Synchronously, when asked.
+            (make-directory (expand-file-name "c" dir))
+            (with-temp-file (expand-file-name "c/Cargo.toml" dir))
+            (setf (eglot-trx-ignores--resolution-time
+                   (gethash root eglot-trx-ignores--cache))
+                  0)
+            (let ((eglot-trx-ignores--synchronous t))
+              (should (member "./c/target/" (eglot-trx-ignores-for pr))))
+            (should (= refreshed 2))
+            (should (zerop (hash-table-count
+                            eglot-trx-ignores--recompute-timers)))
+            ;; Refreshing cancels a pending recomputation.
+            (setf (eglot-trx-ignores--resolution-time
+                   (gethash root eglot-trx-ignores--cache))
+                  0)
+            (eglot-trx-ignores-for pr)
+            (should (= (hash-table-count eglot-trx-ignores--recompute-timers) 1))
+            (eglot-trx-ignores-refresh)
+            (should (zerop (hash-table-count
+                            eglot-trx-ignores--recompute-timers))))
+        (advice-remove 'eglot-trx-ignores--compute 'eglot-trx-ignores-test)
+        (eglot-trx-ignores--cancel-recomputes)))))
+
+(ert-deftest eglot-trx-ignores-test-listing ()
+  "Directories are told apart from files, and each is listed once."
+  (eglot-trx-ignores-test--with-tree dir '("sub/" "file")
+    (make-symbolic-link (expand-file-name "sub" dir) (expand-file-name "link" dir))
+    (pcase-let ((`(,names . ,subdirs) (eglot-trx-ignores--listing dir)))
+      (should (equal (sort names) '("." ".." "file" "link" "sub")))
+      (should (equal (sort subdirs) '("." ".." "link" "sub"))))
+    (should-not (eglot-trx-ignores--listing (expand-file-name "none/" dir)))
+    (let ((eglot-trx-ignores--listings (make-hash-table :test #'equal)))
+      (eglot-trx-ignores--listing dir)
+      (with-temp-file (expand-file-name "new" dir))
+      (should-not (member "new" (eglot-trx-ignores--dir-names dir))))))
+
 ;;;; project.el integration
 
 (ert-deftest eglot-trx-ignores-test-project-files-vc-less ()

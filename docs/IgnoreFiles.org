@@ -173,8 +173,13 @@ are too broad with =!PAT= in ~eglot-trx-ignores-extra~.
 
 ** Caching
 
-The ignores of a project are computed once per
-~eglot-trx-ignores-cache-timeout~ (60 seconds), or when the rules change.
+The ignores of a project are computed when first needed, and again when the
+rules change. After ~eglot-trx-ignores-cache-timeout~ (60 seconds), they're
+still used, but computed again once Emacs has been idle for
+~eglot-trx-ignores-recompute-delay~ (2 seconds); if they changed, language
+servers are sent their updated settings. For projects on remote hosts the
+timeout is ~eglot-trx-ignores-remote-cache-timeout~ (600 seconds), and the scan
+for markers goes at most ~eglot-trx-ignores-remote-scan-depth~ (1) levels deep.
 =M-x eglot-trx-ignores-refresh= forgets them at once, after cloning a
 repository into the project or changing =.dir-locals.el=. It also clears
 project.el's cache of dir-local variables, and sends language servers their

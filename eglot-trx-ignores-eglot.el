@@ -87,12 +87,15 @@ The files are those ignored in the project of SERVER.  A rename
 between an ignored and a watched file is passed as a deletion or a
 creation."
   (pcase-let* ((`(,desc ,action ,file ,file1) event)
+               ;; What ignores a file name also ignores it as a
+               ;; directory name, so the file is only looked at when
+               ;; only patterns for directories match.
                (ignored (lambda (f)
-                          (and f (eglot-trx-ignores-server-ignored-p
-                                  server
-                                  (if (file-directory-p f)
-                                      (file-name-as-directory f)
-                                    f))))))
+                          (and f
+                               (or (eglot-trx-ignores-server-ignored-p server f)
+                                   (and (eglot-trx-ignores-server-ignored-p
+                                         server (file-name-as-directory f))
+                                        (file-directory-p f)))))))
     (if (eq action 'renamed)
         (let ((from (funcall ignored file))
               (to (funcall ignored file1)))

@@ -810,7 +810,7 @@ It is enough for `eglot-client-capabilities'."
      (insert "fn a() {}\n    fn b() {}\nfn c() {}\n")
      (setq eglot-trx--active '(code-lens))
      (cl-letf (((symbol-function 'eglot-trx-server-capable) #'ignore))
-       (eglot-trx-code-lens--apply 'srv ,lenses 'token))
+       (eglot-trx-code-lens--apply 'srv ,lenses))
      ,@body))
 
 (defun eglot-trx-test--lens (line char title &optional command)
@@ -930,7 +930,7 @@ It is enough for `eglot-client-capabilities'."
       (let ((eglot-trx-code-lens-indicator nil))
         (cl-letf (((symbol-function 'eglot-trx-server-capable) #'ignore))
           (eglot-trx-code-lens--apply
-           'srv (vector (eglot-trx-test--lens 0 1 "run a")) 'token)))
+           'srv (vector (eglot-trx-test--lens 0 1 "run a")))))
       (should (equal (eglot-trx-test--lens-titles-at 1 2) '("run a")))
       (should-not (eglot-trx-test--lens-titles-at 3 2))))
   ;; Without defuns, the range alone counts.
@@ -1039,6 +1039,180 @@ It is enough for `eglot-client-capabilities'."
       (let ((s (eglot-trx-code-lens--header-line)))
         (should (equal (substring-no-properties s) "first"))
         (should (get-text-property 0 'eglot-trx-code-lens s))))))
+
+;;;;; Resolution
+
+(defun eglot-trx-test--unresolved-lens (line char &optional data)
+  "Return a CodeLens on LINE and CHAR without a command, with DATA."
+  `(:range (:start (:line ,line :character ,char)
+            :end (:line ,line :character ,(1+ char)))
+    :data ,(or data line)))
+
+(defmacro eglot-trx-test--with-resolving (&rest body)
+  "Run BODY in a lens buffer with resolve requests captured.
+In BODY, `requests' is a list (ID PARAMS SUCCESS-FN) of the resolve
+requests made, latest first, `cancelled' the ids cancelled, and
+`renders' the number of renders since BODY started."
+  (declare (indent 0) (debug t))
+  `(let ((eglot-trx-code-lens-display 'above)
+         (eglot-trx-code-lens-indicator nil)
+         (eglot-advertise-cancellation t)
+         (requests nil) (cancelled nil) (renders 0) (next-id 0))
+     (with-temp-buffer
+       (insert "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\n")
+       (setq eglot-trx--active '(code-lens))
+       (cl-letf* (((symbol-function 'eglot-trx-server-capable)
+                   (lambda (_ &rest feats)
+                     (equal feats '(:codeLensProvider :resolveProvider))))
+                  ((symbol-function 'jsonrpc-running-p) (lambda (_) t))
+                  ((symbol-function 'jsonrpc-notify)
+                   (lambda (_ method params)
+                     (should (eq method '$/cancelRequest))
+                     (push (plist-get params :id) cancelled)))
+                  ((symbol-function 'jsonrpc-async-request)
+                   (lambda (_ method params &rest args)
+                     (should (eq method :codeLens/resolve))
+                     (push (list (cl-incf next-id) params
+                                 (plist-get args :success-fn))
+                           requests)
+                     (list next-id nil)))
+                  (render (symbol-function 'eglot-trx-code-lens--render))
+                  ((symbol-function 'eglot-trx-code-lens--render)
+                   (lambda () (cl-incf renders) (funcall render))))
+         (unwind-protect (progn ,@body)
+           (eglot-trx-code-lens--cancel-flush))))))
+
+(defun eglot-trx-test--resolution (lens title)
+  "Return LSP code LENS resolved with a command titled TITLE."
+  (append lens `(:command (:title ,title :command "cmd"))))
+
+(defun eglot-trx-test--shown ()
+  "Return the lens titles of the overlays, in buffer order."
+  (mapcar (lambda (o) (string-trim (substring-no-properties
+                                    (overlay-get o 'before-string))))
+          (sort (copy-sequence eglot-trx-code-lens--overlays)
+                :key #'overlay-start)))
+
+(ert-deftest eglot-trx-test-code-lens-resolve-batched ()
+  "Resolutions arriving together are rendered once."
+  (eglot-trx-test--with-resolving
+    (let ((lenses (vconcat (mapcar (lambda (l)
+                                     (eglot-trx-test--unresolved-lens l 0))
+                                   '(0 1 2 3)))))
+      (eglot-trx-code-lens--apply 'srv lenses)
+      (should (= renders 1))
+      (should (= (length requests) 4))
+      (setq renders 0)
+      (pcase-dolist (`(,_ ,params ,success) requests)
+        (funcall success (eglot-trx-test--resolution
+                          params (format "lens %s" (plist-get params :data)))))
+      ;; Nothing rendered yet: one render is pending.
+      (should (= renders 0))
+      (should (timerp eglot-trx-code-lens--timer))
+      (eglot-trx-code-lens--flush (current-buffer))
+      (should (= renders 1))
+      (should-not eglot-trx-code-lens--timer)
+      (should (equal (eglot-trx-test--shown)
+                     '("lens 0" "lens 1" "lens 2" "lens 3")))
+      ;; A resolution that changes nothing renders nothing.
+      (eglot-trx-code-lens--flush (current-buffer))
+      (should (= renders 1)))))
+
+(ert-deftest eglot-trx-test-code-lens-resolve-superseded ()
+  "Resolutions for replaced lenses are cancelled and ignored."
+  (eglot-trx-test--with-resolving
+    (eglot-trx-code-lens--apply
+     'srv (vector (eglot-trx-test--unresolved-lens 0 0 "old")))
+    (let ((old (car requests)))
+      (setq requests nil)
+      (eglot-trx-code-lens--apply
+       'srv (vector (eglot-trx-test--unresolved-lens 0 0 "new")))
+      (should (equal cancelled (list (car old))))
+      (setq renders 0)
+      (funcall (nth 2 old) (eglot-trx-test--resolution (nth 1 old) "old"))
+      (should-not eglot-trx-code-lens--timer)
+      (should (= renders 0))
+      (should-not (eglot-trx-test--shown))
+      (pcase-let ((`(,_ ,params ,success) (car requests)))
+        (funcall success (eglot-trx-test--resolution params "new")))
+      (eglot-trx-code-lens--flush (current-buffer))
+      (should (equal (eglot-trx-test--shown) '("new"))))
+    ;; Turning the extension off cancels them too, and the pending render.
+    (setq requests nil cancelled nil)
+    (eglot-trx-code-lens--apply
+     'srv (vector (eglot-trx-test--unresolved-lens 1 0)))
+    (pcase-let ((`(,id ,params ,success) (car requests)))
+      (eglot-trx-code-lens--disable)
+      (should (equal cancelled (list id)))
+      (setq renders 0)
+      (funcall success (eglot-trx-test--resolution params "late"))
+      (should-not eglot-trx-code-lens--timer)
+      (should (= renders 0)))))
+
+(ert-deftest eglot-trx-test-code-lens-resolve-reused ()
+  "Lenses sent again unchanged keep their resolution without a request."
+  (eglot-trx-test--with-resolving
+    (let ((lenses (vector (eglot-trx-test--unresolved-lens 0 0)
+                          (eglot-trx-test--unresolved-lens 2 0))))
+      (eglot-trx-code-lens--apply 'srv lenses)
+      (pcase-dolist (`(,_ ,params ,success) requests)
+        (funcall success (eglot-trx-test--resolution
+                          params (format "lens %s" (plist-get params :data)))))
+      (eglot-trx-code-lens--flush (current-buffer))
+      (setq requests nil)
+      ;; After an edit, the server sends one lens unchanged and one moved.
+      (goto-char (point-max))
+      (insert "\n")
+      (eglot-trx-code-lens--apply
+       'srv (vector (eglot-trx-test--unresolved-lens 0 0)
+                    (eglot-trx-test--unresolved-lens 3 0 2)))
+      (should (equal (mapcar #'cadr requests)
+                     (list (eglot-trx-test--unresolved-lens 3 0 2))))
+      (should (equal (eglot-trx-test--shown) '("lens 0")))
+      ;; Shown in a window, it is resolved again, and before it runs.
+      (setq requests nil)
+      (save-window-excursion
+        (set-window-buffer nil (current-buffer))
+        (eglot-trx-code-lens--flush (current-buffer))
+        (should (equal (mapcar #'cadr requests)
+                       (list (eglot-trx-test--unresolved-lens 0 0))))))
+    (setq requests nil)
+    (let ((executed nil))
+      (cl-letf (((symbol-function 'eglot--current-server-or-lose)
+                 (lambda () 'srv))
+                ((symbol-function 'eglot--request)
+                 (lambda (_ method params &rest _)
+                   (should (eq method :codeLens/resolve))
+                   (eglot-trx-test--resolution params "fresh")))
+                ((symbol-function 'eglot-execute)
+                 (lambda (_ cmd) (push (plist-get cmd :title) executed))))
+        (eglot-trx-code-lens--apply
+         'srv (vector (eglot-trx-test--unresolved-lens 0 0)))
+        (should-not requests)
+        (goto-char (point-min))
+        (eglot-trx-code-lens-execute)
+        (should (equal executed '("fresh")))))
+    ;; After a refresh from the server, nothing is reused.
+    (setq eglot-trx-code-lens--resolved nil)
+    (eglot-trx-code-lens--apply
+     'srv (vector (eglot-trx-test--unresolved-lens 0 0)))
+    (should (= (length requests) 1))))
+
+(ert-deftest eglot-trx-test-code-lens-groups-cached ()
+  "The lenses are sorted once until they or the text change."
+  (eglot-trx-test--with-lenses
+      (vector (eglot-trx-test--lens 2 0 "third")
+              (eglot-trx-test--lens 1 4 "first"))
+    (let ((groups (eglot-trx-code-lens--groups)))
+      (should (eq groups (eglot-trx-code-lens--groups)))
+      (goto-char (point-min))
+      (should-not (eglot-trx-code-lens--on-line))
+      (forward-line 1)
+      (should (equal (mapcar #'eglot-trx-code-lens--title
+                             (eglot-trx-code-lens--on-line))
+                     '("first")))
+      (insert "x")
+      (should-not (eq groups (eglot-trx-code-lens--groups))))))
 
 ;;;; Semantic tokens
 

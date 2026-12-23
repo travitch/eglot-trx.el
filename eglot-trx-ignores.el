@@ -161,9 +161,28 @@ directories whose name starts with a dot, and those already ignored.
   :safe #'natnump
   :set #'eglot-trx-ignores--clear-cache-on-set)
 
+(defcustom eglot-trx-ignores-remote-scan-depth 1
+  "The most directory levels to search for markers in remote projects.
+In projects on remote hosts (see `file-remote-p'), the scan for markers
+goes no deeper than this, or `eglot-trx-ignores-scan-depth' if lower,
+since each directory listed costs a round trip.  nil for no limit."
+  :type '(choice (const :tag "No limit" nil) natnum)
+  :set #'eglot-trx-ignores--clear-cache-on-set)
+
 (defcustom eglot-trx-ignores-cache-timeout 60
   "Seconds for which a project's computed ignores are reused.
-\\[eglot-trx-ignores-refresh] forgets them at once."
+After that, they are still used, but computed again when Emacs is idle
+\(see `eglot-trx-ignores-recompute-delay'); if that changes them,
+`eglot-trx-ignores-refresh-hook' runs.  \\[eglot-trx-ignores-refresh]
+forgets them at once."
+  :type 'number)
+
+(defcustom eglot-trx-ignores-remote-cache-timeout 600
+  "Like `eglot-trx-ignores-cache-timeout', for projects on remote hosts."
+  :type 'number)
+
+(defcustom eglot-trx-ignores-recompute-delay 2
+  "Seconds of idleness after which expired ignores are computed again."
   :type 'number)
 
 (defvar eglot-trx-ignores-subroot-functions
@@ -339,9 +358,40 @@ only match directories."
                                        (error-message-string err)))
                               nil)))))))
 
+(defvar eglot-trx-ignores--listings nil
+  "Listings of the directories read while computing ignores, or nil.
+A hash table mapping directory names to their
+`eglot-trx-ignores--listing', so each is read once.")
+
+(defun eglot-trx-ignores--listing (dir)
+  "Return the files of DIR: (NAMES . SUBDIRS), or nil if it can't be read.
+NAMES are the names of all its files, including \".\" and \"..\",
+SUBDIRS those of its directories (and symbolic links to directories),
+in the same order.  Directories are told apart without a `stat' of
+each file where possible: `file-name-all-completions' marks them."
+  (let ((known (if eglot-trx-ignores--listings
+                   (gethash dir eglot-trx-ignores--listings 'unknown)
+                 'unknown)))
+    (if (not (eq known 'unknown))
+        known
+      (let ((listing
+             (ignore-errors
+               (let ((completion-regexp-list nil)
+                     names subdirs)
+                 (dolist (f (file-name-all-completions "" dir))
+                   (if (string-suffix-p "/" f)
+                       (let ((n (substring f 0 -1)))
+                         (push n names)
+                         (push n subdirs))
+                     (push f names)))
+                 (cons (nreverse names) (nreverse subdirs))))))
+        (when eglot-trx-ignores--listings
+          (puthash dir listing eglot-trx-ignores--listings))
+        listing))))
+
 (defun eglot-trx-ignores--dir-names (dir)
   "Return the file names in DIR, or nil if it cannot be read."
-  (ignore-errors (directory-files dir nil nil t)))
+  (car (eglot-trx-ignores--listing dir)))
 
 (defun eglot-trx-ignores--vc-backend (names)
   "Return the VC backend whose repository marker is among NAMES, or nil."
@@ -393,9 +443,15 @@ being the markers of the rules that applied."
   "Return subroots of PROJECT found by a bounded scan for markers.
 See `eglot-trx-ignores-scan-depth'.  Directories ignored by the
 subroots found above them are not entered, nor are those whose name
-starts with a dot."
+starts with a dot.  In remote projects, the scan is limited by
+`eglot-trx-ignores-remote-scan-depth'."
   (let* ((root (eglot-trx-ignores--root project))
          (depth (eglot-trx-ignores--setting 'eglot-trx-ignores-scan-depth))
+         (depth (if (and (natnump depth)
+                         (natnump eglot-trx-ignores-remote-scan-depth)
+                         (file-remote-p root))
+                    (min depth eglot-trx-ignores-remote-scan-depth)
+                  depth))
          (extra (eglot-trx-ignores--extra-entries root))
          (found nil)
          ;; Items: (DIR LEVEL ENTRIES), ENTRIES those of the subroots
@@ -404,7 +460,7 @@ starts with a dot."
     (when (and (natnump depth) (> depth 0))
       (while queue
         (pcase-let* ((`(,dir ,level ,inherited) (pop queue))
-                     (names (eglot-trx-ignores--dir-names dir))
+                     (`(,names . ,subdirs) (eglot-trx-ignores--listing dir))
                      (entries inherited))
           (when (or (equal dir root) (eglot-trx-ignores--subroot-p dir names))
             (unless (equal dir root) (push dir found))
@@ -413,12 +469,11 @@ starts with a dot."
                                   inherited)))
           (when (< level depth)
             (let ((re (eglot-trx-ignores--compile entries)))
-              (dolist (n names)
+              (dolist (n subdirs)
                 (unless (or (string-prefix-p "." n)
                             (member n vc-directory-exclusion-list))
                   (let ((child (concat dir n "/")))
-                    (when (and (not (and re (string-match-p re child)))
-                               (file-directory-p child))
+                    (unless (and re (string-match-p re child))
                       (setq queue (nconc queue (list (list child (1+ level)
                                                            entries)))))))))))))
     (nreverse found)))
@@ -434,8 +489,22 @@ starts with a dot."
 (defvar eglot-trx-ignores--cache (make-hash-table :test #'equal)
   "Map project roots to their `eglot-trx-ignores--resolution'.")
 
+(defvar eglot-trx-ignores--recompute-timers (make-hash-table :test #'equal)
+  "Map project roots to the idle timer computing their ignores again.")
+
+(defvar eglot-trx-ignores--synchronous nil
+  "Non-nil to compute expired ignores again at once, not when idle.
+For tests.")
+
+(defun eglot-trx-ignores--cancel-recomputes ()
+  "Cancel the pending recomputations of ignores."
+  (maphash (lambda (_ timer) (cancel-timer timer))
+           eglot-trx-ignores--recompute-timers)
+  (clrhash eglot-trx-ignores--recompute-timers))
+
 (defun eglot-trx-ignores--clear-cache ()
   "Forget the computed ignores of all projects."
+  (eglot-trx-ignores--cancel-recomputes)
   (clrhash eglot-trx-ignores--cache))
 
 (defun eglot-trx-ignores--extra-entries (root)
@@ -456,6 +525,7 @@ From `eglot-trx-ignores-extra' (without negations) and
          (eglot-trx-ignores--dir-locals
           (eglot-trx-ignores--read-dir-locals root))
          (eglot-trx-ignores--resolving t)
+         (eglot-trx-ignores--listings (make-hash-table :test #'equal))
          (subroots nil)
          (entries (eglot-trx-ignores--extra-entries root))
          (negations
@@ -490,18 +560,72 @@ From `eglot-trx-ignores-extra' (without negations) and
                         (eglot-trx-ignores--vc-entries root backend))))
      :time (float-time) :rules (eglot-trx-ignores--rules))))
 
+(defvar eglot-trx-ignores-refresh-hook nil
+  "Hook run when computed ignores may have changed.
+That is by `eglot-trx-ignores-refresh', after forgetting the ignores,
+and when ignores computed again after `eglot-trx-ignores-cache-timeout'
+differ from those used until then.")
+
+(defun eglot-trx-ignores--expired-p (resolution)
+  "Non-nil if RESOLUTION is older than the cache timeout of its project."
+  (>= (- (float-time) (eglot-trx-ignores--resolution-time resolution))
+      (if (file-remote-p (eglot-trx-ignores--resolution-root resolution))
+          eglot-trx-ignores-remote-cache-timeout
+        eglot-trx-ignores-cache-timeout)))
+
+(defun eglot-trx-ignores--recompute (project &optional cache)
+  "Compute the ignores of PROJECT again, in CACHE.
+CACHE defaults to `eglot-trx-ignores--cache'.  Run
+`eglot-trx-ignores-refresh-hook' if they changed.  Return the new
+resolution."
+  (let* ((cache (or cache eglot-trx-ignores--cache))
+         (root (eglot-trx-ignores--root project))
+         (old (gethash root cache))
+         (new (puthash root (eglot-trx-ignores--compute project) cache)))
+    (when (and old
+               (not (and (equal (eglot-trx-ignores--resolution-entries old)
+                                (eglot-trx-ignores--resolution-entries new))
+                         (equal (eglot-trx-ignores--resolution-regexp old)
+                                (eglot-trx-ignores--resolution-regexp new)))))
+      (run-hooks 'eglot-trx-ignores-refresh-hook))
+    new))
+
+(defun eglot-trx-ignores--schedule-recompute (project)
+  "Compute the ignores of PROJECT again when Emacs is idle.
+Unless that is already pending.  Nothing is done if the cache was
+emptied meanwhile."
+  (let ((root (eglot-trx-ignores--root project))
+        (cache eglot-trx-ignores--cache)
+        (timers eglot-trx-ignores--recompute-timers))
+    (unless (gethash root timers)
+      (puthash
+       root
+       (run-with-idle-timer
+        eglot-trx-ignores-recompute-delay nil
+        (lambda ()
+          (remhash root timers)
+          (when (gethash root cache)
+            (with-demoted-errors "eglot-trx ignores: %S"
+              (eglot-trx-ignores--recompute project cache)))))
+       timers))))
+
 (defun eglot-trx-ignores-resolve (project)
-  "Return the computed ignores of PROJECT, from the cache if still valid."
+  "Return the computed ignores of PROJECT, from the cache if possible.
+They are computed if not cached, or if the rules changed.  After
+`eglot-trx-ignores-cache-timeout', the cached ignores are still
+returned, and computed again when Emacs is idle."
   (let* ((root (eglot-trx-ignores--root project))
          (cached (gethash root eglot-trx-ignores--cache)))
-    (if (and cached
-             (< (- (float-time) (eglot-trx-ignores--resolution-time cached))
-                eglot-trx-ignores-cache-timeout)
-             (equal (eglot-trx-ignores--resolution-rules cached)
-                    (eglot-trx-ignores--rules)))
-        cached
-      (puthash root (eglot-trx-ignores--compute project)
-               eglot-trx-ignores--cache))))
+    (cond ((not (and cached
+                     (equal (eglot-trx-ignores--resolution-rules cached)
+                            (eglot-trx-ignores--rules))))
+           (puthash root (eglot-trx-ignores--compute project)
+                    eglot-trx-ignores--cache))
+          ((not (eglot-trx-ignores--expired-p cached)) cached)
+          (eglot-trx-ignores--synchronous
+           (eglot-trx-ignores--recompute project))
+          (t (eglot-trx-ignores--schedule-recompute project)
+             cached))))
 
 (defun eglot-trx-ignores-entries (project)
   "Return the ignore entries of PROJECT.
@@ -533,9 +657,6 @@ project root (.gitignore...) is used."
   (when-let* ((re (eglot-trx-ignores--resolution-regexp
                    (eglot-trx-ignores-resolve project))))
     (string-match-p re (expand-file-name file))))
-
-(defvar eglot-trx-ignores-refresh-hook nil
-  "Hook run by `eglot-trx-ignores-refresh', after forgetting ignores.")
 
 ;;;###autoload
 (defun eglot-trx-ignores-refresh ()

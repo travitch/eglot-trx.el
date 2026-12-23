@@ -1331,10 +1331,15 @@ It is created again if the backend or file setting changed."
             eglot-trx-docview--cache-settings settings))
     eglot-trx-docview--cache))
 
+(defvar eglot-trx-docview--fontified (make-hash-table :test #'equal)
+  "Fontified code by (MODE . CODE); the value is nil if that failed.")
+
 (defun eglot-trx-docview-clear-cache ()
-  "Forget the fetched documents and failures, to fetch them again."
+  "Forget the fetched documents and failures, to fetch them again.
+Also forget the fontified code examples."
   (interactive)
   (eglot-trx-cache-clear (eglot-trx-docview--cache-store))
+  (clrhash eglot-trx-docview--fontified)
   (message "Documentation cache cleared"))
 
 (defvar eglot-trx-docview--inflight (make-hash-table :test #'equal)
@@ -1459,14 +1464,48 @@ this request, or nil."
 (defvar eglot-trx-docview--code-mode nil
   "Major mode of the source buffer, bound while rendering HTML.")
 
+(defvar eglot-trx-docview--fontify-buffers nil
+  "Hidden buffers for fontifying code: an alist (MODE . BUFFER).
+Each buffer is in its major MODE, set up once.")
+
+(defconst eglot-trx-docview--fontified-max 128
+  "The most fontified code strings kept in `eglot-trx-docview--fontified'.")
+
+(defun eglot-trx-docview--fontify-buffer (mode)
+  "Return the hidden buffer for fontifying code in major MODE."
+  (let ((buffer (alist-get mode eglot-trx-docview--fontify-buffers)))
+    (unless (buffer-live-p buffer)
+      (setq buffer (generate-new-buffer
+                    (format " *eglot-trx-docview-fontify %s*" mode) t))
+      (condition-case err
+          (with-current-buffer buffer
+            (delay-mode-hooks (funcall mode)))
+        (error (kill-buffer buffer)
+               (signal (car err) (cdr err))))
+      (setf (alist-get mode eglot-trx-docview--fontify-buffers) buffer))
+    buffer))
+
 (defun eglot-trx-docview--fontify (code mode)
-  "Return CODE fontified by major MODE, or nil if that fails."
-  (ignore-errors
-    (with-temp-buffer
-      (insert code)
-      (delay-mode-hooks (funcall mode))
-      (font-lock-ensure)
-      (buffer-string))))
+  "Return CODE fontified by major MODE, or nil if that fails.
+The result is cached, and one buffer per mode is reused."
+  (let* ((key (cons mode code))
+         (known (gethash key eglot-trx-docview--fontified 'unknown)))
+    (if (not (eq known 'unknown))
+        known
+      (let ((result
+             (ignore-errors
+               (with-current-buffer (eglot-trx-docview--fontify-buffer mode)
+                 (let ((inhibit-read-only t))
+                   (erase-buffer)
+                   (insert code)
+                   (font-lock-ensure)
+                   (prog1 (buffer-string)
+                     (erase-buffer)))))))
+        (when (>= (hash-table-count eglot-trx-docview--fontified)
+                  eglot-trx-docview--fontified-max)
+          (clrhash eglot-trx-docview--fontified))
+        (puthash key result eglot-trx-docview--fontified)
+        result))))
 
 (defun eglot-trx-docview--pre-language (dom)
   "Return the language of the code block DOM, a string, or nil."

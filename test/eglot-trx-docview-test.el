@@ -515,6 +515,40 @@
    (let ((eglot-trx-docview-fill-width 70))
      (eglot-trx-docview-render-html dom))))
 
+(ert-deftest eglot-trx-docview-test-fontify ()
+  "Code is fontified in one buffer per mode, and the results cached."
+  (let ((eglot-trx-docview--fontified (make-hash-table :test #'equal))
+        (eglot-trx-docview--fontify-buffers nil)
+        (modes 0))
+    (cl-flet ((fresh (code)
+                (with-temp-buffer
+                  (insert code)
+                  (delay-mode-hooks (emacs-lisp-mode))
+                  (font-lock-ensure)
+                  (buffer-string)))
+              (counting-mode ()
+                (cl-incf modes)
+                (emacs-lisp-mode)))
+      (unwind-protect
+          (let* ((a "(defun f () \"doc\" 1)")
+                 (b "(let ((x 1)) ;; note\n  x)")
+                 (fa (eglot-trx-docview--fontify a #'counting-mode)))
+            (should (equal-including-properties fa (fresh a)))
+            (should (eq fa (eglot-trx-docview--fontify a #'counting-mode)))
+            (should (equal-including-properties
+                     (eglot-trx-docview--fontify b #'counting-mode) (fresh b)))
+            (should (= modes 1))
+            ;; A mode that fails gives nil, also from the cache.
+            (should-not (eglot-trx-docview--fontify a #'error))
+            (should-not (eglot-trx-docview--fontify a #'error))
+            ;; The cache is bounded.
+            (dotimes (i (1+ eglot-trx-docview--fontified-max))
+              (eglot-trx-docview--fontify (format "%d" i) #'counting-mode))
+            (should (<= (hash-table-count eglot-trx-docview--fontified)
+                        eglot-trx-docview--fontified-max)))
+        (pcase-dolist (`(,_ . ,buffer) eglot-trx-docview--fontify-buffers)
+          (kill-buffer buffer))))))
+
 (ert-deftest eglot-trx-docview-test-anchor-block ()
   "The block documenting an anchor, for the usual page structures."
   (let ((dom (eglot-trx-docview-parse-html

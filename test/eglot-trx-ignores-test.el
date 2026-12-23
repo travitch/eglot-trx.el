@@ -441,8 +441,9 @@ with `project--value-in-dir', which `eglot-trx-ignores-mode' advises."
 (ert-deftest eglot-trx-ignores-test-workspace-diagnostics ()
   "Workspace diagnostics of ignored files are dropped."
   (eglot-trx-ignores-test--with-ignored "/gen/"
-    (cl-letf (((symbol-function 'eglot--find-buffer-visiting) #'ignore))
+    (cl-letf (((symbol-function 'eglot--managed-buffers) #'ignore))
       (let* ((flymake-list-only-diagnostics nil)
+             (eglot-trx-diagnostics--reports (make-hash-table :test #'eq))
              (diag '(:range (:start (:line 0 :character 0)
                              :end (:line 0 :character 1))
                      :severity 1 :message "m"))

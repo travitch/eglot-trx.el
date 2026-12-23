@@ -172,28 +172,43 @@ Return a canceller."
       (setq alive nil)
       (when cancel (funcall cancel)))))
 
+(defun eglot-trx-docview-rust--source-key (url)
+  "Return the key of the page read for URL: URL and, if local, its mtime."
+  (list url
+        (and (string-prefix-p "file:" url)
+             (file-attribute-modification-time
+              (file-attributes (eglot-uri-to-path
+                                (eglot-trx-docview--strip-fragment url)))))))
+
 (defun eglot-trx-docview-rust--request (subject done)
-  "Fetch the rustdoc page of SUBJECT's :external-docs, then call DONE."
+  "Fetch the rustdoc page of SUBJECT's :external-docs, then call DONE.
+If that page is the one shown, unchanged, it is not read again."
   (if-let* ((url (eglot-trx-docview-rust--url
                   (plist-get subject :external-docs))))
-      (eglot-trx-docview-rust--fetch
-       url
-       (lambda (status data)
-         (if (not (and (eq status 'ok) data))
-             (funcall done status data)
-           (condition-case err
-               (let* ((url (car data))
-                      (dom (eglot-trx-docview-parse-html (cdr data)))
-                      (fragment (eglot-trx-docview-url-fragment url)))
-                 (funcall done 'ok
-                          (when-let* ((part (or (and fragment
-                                                     (eglot-trx-docview-anchor-block
-                                                      dom fragment))
-                                                (eglot-trx-docview-rustdoc-top
-                                                 dom))))
-                            (list :url url
-                                  :dom (eglot-trx-docview-prune part)))))
-             (error (funcall done 'error (error-message-string err)))))))
+      (let ((key (eglot-trx-docview-rust--source-key url)))
+        (if (and eglot-trx-docview-current-key
+                 (equal key eglot-trx-docview-current-key))
+            (progn (funcall done 'ok (list :source key)) nil)
+          (eglot-trx-docview-rust--fetch
+           url
+           (lambda (status data)
+             (if (not (and (eq status 'ok) data))
+                 (funcall done status data)
+               (condition-case err
+                   (let* ((url (car data))
+                          (dom (eglot-trx-docview-parse-html
+                                (cdr data)
+                                (eglot-trx-docview--strip-fragment url)))
+                          (fragment (eglot-trx-docview-url-fragment url)))
+                     (funcall done 'ok
+                              (when-let* ((part (or (and fragment
+                                                         (eglot-trx-docview-anchor-block
+                                                          dom fragment))
+                                                    (eglot-trx-docview-rustdoc-top
+                                                     dom))))
+                                (list :url url :source key
+                                      :dom (eglot-trx-docview-prune part)))))
+                 (error (funcall done 'error (error-message-string err)))))))))
     (funcall done 'ok nil)
     nil))
 
@@ -217,7 +232,7 @@ Return a canceller."
  :order 20
  :delay 0.3
  :request #'eglot-trx-docview-rust--request
- :key (lambda (payload) (plist-get payload :url))
+ :key (lambda (payload) (plist-get payload :source))
  :render #'eglot-trx-docview-rust--render)
 
 (provide 'eglot-trx-docview-rust)

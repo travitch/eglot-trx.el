@@ -96,7 +96,10 @@ Eglot sends the server.
 - *will-rename*: the server is asked for edits before a file or directory is
   renamed (e.g. to update imports), applied like any Eglot edit (see
   ~eglot-confirm-server-edits~). Set ~eglot-trx-rename-advise-dired~ to nil to
-  only use ~eglot-trx-rename-file~.
+  only use ~eglot-trx-rename-file~. A Dired or Wdired operation renaming
+  several files asks each server once, for all of them. A server that takes
+  more than ~eglot-trx-rename-timeout~ (5 seconds) is not waited for: the
+  files are renamed without its edits.
 - *workspace-diagnostics*: adds diagnostics for unopened project files to
   ~flymake-show-project-diagnostics~. Set
   ~eglot-trx-workspace-diagnostics-on-save~ to refresh them on every save.
@@ -218,7 +221,10 @@ server's hover and definition, and language-specific information:
   =python~3.14=, newest first). It reads ~devdocs-data-dir~ directly, so
   devdocs.el is only needed to install documents. Qualified names match
   entries ending with them; an unqualified name only a unique such entry. Only
-  the part of the page about the symbol is shown.
+  the part of the page about the symbol is shown. A document's index is read
+  when first searched, or ahead of time once Emacs is idle for
+  ~eglot-trx-docview-devdocs-preload-delay~ (3 seconds) after
+  ~eglot-trx-docview-mode~ is turned on in a buffer that searches it.
 - *docs-rs*: prefers local documentation when it exists
   (~eglot-trx-docview-rust-prefer-local~): =rustup component add rust-docs=
   for the standard library, =cargo doc= for dependencies.
@@ -238,8 +244,13 @@ server's hover and definition, and language-specific information:
   ~eglot-trx-docview-java-repository-url~ into
   ~eglot-trx-docview-java-javadoc-directory~.
 - *pypi*: the package's summary, links and README
-  (~eglot-trx-docview-pypi-description~). Nothing for the standard library or
-  project files.
+  (~eglot-trx-docview-pypi-description~, cut at
+  ~eglot-trx-docview-pypi-description-max~ characters). Nothing for the
+  standard library or project files. The installed distributions are read
+  from =site-packages= as needed; whether it changed (after a =pip install=)
+  is checked at most every ~eglot-trx-docview-python-site-check-interval~
+  seconds (5; ~eglot-trx-docview-python-remote-site-check-interval~, 60, for
+  remote directories).
 - *npm*: the package's description, links, license and README
   (~eglot-trx-docview-npm-readme~), read offline from =node_modules=. Packages
   that aren't installed are fetched from the registry, without README (the
@@ -272,7 +283,8 @@ fetches aren't retried for ~eglot-trx-docview-failure-ttl~ (both an hour);
 is ~eglot-trx-docview-cache-file~, persistent and shared between Emacs
 processes; otherwise it is in memory (~eglot-trx-docview-cache-backend~
 chooses explicitly). Concurrent requests for a page share one fetch. Local
-files are never cached.
+files are never cached. The last few pages parsed are kept in memory, and
+parsed again only if their HTML changed.
 
 Set ~eglot-trx-docview-network~ to nil to never fetch: ~docs-rs~ and ~javadoc~
 then use only local documentation, ~npm~ only installed packages, and ~pypi~,
@@ -283,7 +295,10 @@ then use only local documentation, ~npm~ only installed packages, and ~pypi~,
 ~eglot-trx-docview-define-source~ defines a source by a request function
 (taking the subject and a callback, returning a canceller) and a render
 function. ~eglot-trx-docview-subject-functions~ lets a backend add to the
-subject. ~eglot-trx-docview-fetch~, ~eglot-trx-docview-render-html~ and
+subject. A request can compare its payload's key with
+~eglot-trx-docview-current-key~, the key of the body shown, to skip reading a
+page again. ~eglot-trx-docview-fetch~, ~eglot-trx-docview-parse-html~ (which
+caches by a key such as the URL), ~eglot-trx-docview-render-html~ and
 ~eglot-trx-docview-anchor-block~ help with web documentation, and
 =eglot-trx-cache.el= provides in-memory or SQLite caches
 (~eglot-trx-cache-create~, ~-get~, ~-put~, ~-remove~, ~-purge~, ~-clear~).

@@ -515,6 +515,154 @@ the server had answered."
                        [(:scheme "untitled" :pattern (:glob "**/*"))] py)))
       (delete-directory dir t))))
 
+(defmacro eglot-trx-test--with-rename-server (requests notes &rest body)
+  "Run BODY with a fake server for every file, recording its messages.
+REQUESTS and NOTES are variables, to which the params of
+willRenameFiles requests and didRenameFiles notifications are pushed."
+  (declare (indent 2) (debug t))
+  `(cl-letf (((symbol-function 'eglot-trx-rename--servers)
+              (lambda (_file _op) '(srv)))
+             ((symbol-function 'jsonrpc-name) (lambda (_) "srv"))
+             ((symbol-function 'jsonrpc-request)
+              (lambda (_server method params &rest _)
+                (should (eq method :workspace/willRenameFiles))
+                (push params ,requests)
+                nil))
+             ((symbol-function 'jsonrpc-notify)
+              (lambda (_server method params)
+                (should (eq method :workspace/didRenameFiles))
+                (push params ,notes))))
+     (unwind-protect
+         (progn
+           (eglot-trx-rename--setup)
+           ,@body)
+       (eglot-trx-rename--teardown))))
+
+(defun eglot-trx-test--renamed (params)
+  "Return the (OLD . NEW) base names in RenameFilesParams PARAMS."
+  (mapcar (lambda (f)
+            (cons (file-name-nondirectory (eglot-uri-to-path (plist-get f :oldUri)))
+                  (file-name-nondirectory (eglot-uri-to-path (plist-get f :newUri)))))
+          (plist-get params :files)))
+
+(ert-deftest eglot-trx-test-rename-dired-batch ()
+  "A Dired rename of several files asks each server once."
+  (let* ((dir (file-name-as-directory (make-temp-file "eglot-trx-rename" t)))
+         (target (file-name-as-directory (expand-file-name "sub" dir)))
+         (files (mapcar (lambda (n) (expand-file-name n dir))
+                        '("a.py" "b.py" "c.py")))
+         (eglot-trx-rename-advise-dired t)
+         requests notes)
+    (unwind-protect
+        (progn
+          (make-directory target)
+          (dolist (f files) (write-region "" nil f))
+          (eglot-trx-test--with-rename-server requests notes
+            (with-current-buffer (dired-noselect dir)
+              (unwind-protect
+                  (dired-create-files
+                   #'dired-rename-file "Move" files
+                   (lambda (from)
+                     (expand-file-name (file-name-nondirectory from) target)))
+                (kill-buffer))))
+          (should (= 1 (length requests)))
+          (should (equal (eglot-trx-test--renamed (car requests))
+                         '(("a.py" . "a.py") ("b.py" . "b.py")
+                           ("c.py" . "c.py"))))
+          (should (string-suffix-p "/sub/a.py"
+                                   (plist-get (aref (plist-get (car requests)
+                                                               :files)
+                                                    0)
+                                              :newUri)))
+          (should (= 1 (length notes)))
+          (should (= 3 (length (plist-get (car notes) :files))))
+          (should (file-exists-p (expand-file-name "c.py" target))))
+      (delete-directory dir t))))
+
+(ert-deftest eglot-trx-test-rename-dired-asking ()
+  "A rename whose names are asked for is reported file by file."
+  (let* ((dir (file-name-as-directory (make-temp-file "eglot-trx-rename" t)))
+         (files (mapcar (lambda (n) (expand-file-name n dir)) '("a.py" "b.py")))
+         (eglot-trx-rename-advise-dired t)
+         (asked 0)
+         requests notes)
+    (unwind-protect
+        (progn
+          (dolist (f files) (write-region "" nil f))
+          (eglot-trx-test--with-rename-server requests notes
+            (with-current-buffer (dired-noselect dir)
+              (unwind-protect
+                  (cl-letf (((symbol-function 'dired-query)
+                             (lambda (&rest _) (cl-incf asked) t)))
+                    (dired-create-files
+                     #'dired-rename-file "Rename" files
+                     (lambda (from)
+                       (and (dired-query 'q "Rename %s?" from)
+                            (concat from ".bak")))))
+                (kill-buffer))))
+          (should (= asked 2))           ; Not asked twice.
+          (should (= 2 (length requests)))
+          (should (= 1 (length notes)))
+          (should (file-exists-p (expand-file-name "b.py.bak" dir))))
+      (delete-directory dir t))))
+
+(ert-deftest eglot-trx-test-rename-wdired-batch ()
+  "Wdired renames ask each server once, cycles included."
+  (require 'wdired)
+  (let* ((dir (file-name-as-directory (make-temp-file "eglot-trx-rename" t)))
+         (a (expand-file-name "a.py" dir))
+         (b (expand-file-name "b.py" dir))
+         (c (expand-file-name "c.py" dir))
+         (eglot-trx-rename-advise-dired t)
+         (wdired-use-interactive-rename nil)
+         requests notes)
+    (unwind-protect
+        (progn
+          (write-region "a" nil a) (write-region "b" nil b)
+          (eglot-trx-test--with-rename-server requests notes
+            (with-current-buffer (dired-noselect dir)
+              (unwind-protect
+                  (wdired-do-renames (list (cons a b) (cons b a)
+                                           (cons c (expand-file-name "d.py" dir))))
+                (kill-buffer))))
+          (should (= 1 (length requests)))
+          (should (equal (eglot-trx-test--renamed (car requests))
+                         '(("a.py" . "b.py") ("b.py" . "a.py")
+                           ("c.py" . "d.py"))))
+          ;; c.py does not exist: its rename failed.
+          (should (= 1 (length notes)))
+          (should (equal (sort (eglot-trx-test--renamed (car notes)))
+                         '(("a.py" . "b.py") ("b.py" . "a.py")))))
+      (delete-directory dir t))))
+
+(ert-deftest eglot-trx-test-rename-timeout ()
+  "A server that sends no edits in time does not prevent the rename."
+  (let* ((dir (file-name-as-directory (make-temp-file "eglot-trx-rename" t)))
+         (a (expand-file-name "a.py" dir))
+         (eglot-trx-rename-timeout 0.1)
+         timeout messages)
+    (unwind-protect
+        (progn
+          (write-region "" nil a)
+          (cl-letf (((symbol-function 'eglot-trx-rename--servers)
+                     (lambda (_file _op) '(srv)))
+                    ((symbol-function 'jsonrpc-name) (lambda (_) "srv"))
+                    ((symbol-function 'jsonrpc-request)
+                     (lambda (_server _method _params &rest args)
+                       (setq timeout (plist-get args :timeout))
+                       (signal 'jsonrpc-error
+                               '("request id=1 failed:"
+                                 (jsonrpc-error-message . "Timed out")))))
+                    ((symbol-function 'jsonrpc-notify) #'ignore)
+                    ((symbol-function 'message)
+                     (lambda (&rest args) (push (apply #'format args) messages))))
+            (eglot-trx-rename-file a (expand-file-name "b.py" dir)))
+          (should (eql timeout 0.1))
+          (should (file-exists-p (expand-file-name "b.py" dir)))
+          (should (cl-some (lambda (m) (string-search "within 0.1s" m))
+                           messages)))
+      (delete-directory dir t))))
+
 ;;;; Workspace diagnostics
 
 (ert-deftest eglot-trx-test-diagnostics-store ()
@@ -529,8 +677,14 @@ the server had answered."
                     (:kind "full" :uri "file:///p/clean.py" :items [])
                     (:kind "full" :uri "file:///p/open.py" :items [,diag])
                     (:kind "unchanged" :uri "file:///p/kept.py")]))
-    (cl-letf (((symbol-function 'eglot--find-buffer-visiting)
-               (lambda (_ path) (equal path "/p/open.py"))))
+    (cl-letf (((symbol-function 'eglot--managed-buffers) #'ignore)
+              ((symbol-function 'eglot-trx-diagnostics--visited-paths)
+               (lambda (_)
+                 (let ((h (make-hash-table :test #'equal)))
+                   (puthash "/p/open.py" t h)
+                   h)))
+              (eglot-trx-diagnostics--reports
+               (make-hash-table :test #'eq)))
       (should (= 2 (eglot-trx-diagnostics--store 'srv reports))))
     (should (equal (sort (mapcar (lambda (e) (substring-no-properties (car e)))
                                  flymake-list-only-diagnostics))
@@ -541,6 +695,50 @@ the server had answered."
       (should (equal (flymake-diagnostic-beg d) '(2 . 3)))
       (should (eq (alist-get 'eglot-lsp-diag (flymake-diagnostic-data d))
                   diag)))))
+
+(ert-deftest eglot-trx-test-diagnostics-result-ids ()
+  "Result ids are sent back, and unchanged reports keep diagnostics."
+  (let* ((flymake-list-only-diagnostics nil)
+         (eglot-trx-diagnostics--reports (make-hash-table :test #'eq))
+         (diag '(:range (:start (:line 0 :character 0)
+                         :end (:line 0 :character 1))
+                 :severity 1 :message "m"))
+         sent)
+    (cl-letf (((symbol-function 'eglot--managed-buffers) #'ignore)
+              ((symbol-function 'eglot-trx-server-capable) #'ignore)
+              ((symbol-function 'jsonrpc-async-request)
+               (lambda (_server _method params &rest args)
+                 (push (plist-get params :previousResultIds) sent)
+                 (funcall (plist-get args :success-fn)
+                          (list :items
+                                (if (cdr sent)
+                                    ;; The second time, a.py is unchanged
+                                    ;; and b.py is gone.
+                                    [(:kind "unchanged" :uri "file:///p/a.py"
+                                      :resultId "a2")]
+                                  `[(:kind "full" :uri "file:///p/a.py"
+                                     :resultId "a1" :items [,diag])
+                                    (:kind "full" :uri "file:///p/b.py"
+                                     :resultId "b1" :items [,diag])
+                                    (:kind "full" :uri "file:///p/c.py"
+                                     :items [])]))))))
+      (eglot-trx-diagnostics--refresh 'srv)
+      (should (equal (car sent) []))
+      (should (= 2 (length flymake-list-only-diagnostics)))
+      (eglot-trx-diagnostics--refresh 'srv)
+      (should (equal (sort (append (car sent) nil)
+                           :key (lambda (e) (plist-get e :uri)))
+                     '((:uri "file:///p/a.py" :value "a1")
+                       (:uri "file:///p/b.py" :value "b1"))))
+      (should (equal (mapcar #'car flymake-list-only-diagnostics)
+                     '("/p/a.py")))
+      (should (= 1 (length (cdar flymake-list-only-diagnostics))))
+      ;; Eglot dropping its entry (when the file is visited, say) does
+      ;; not lose the diagnostics an unchanged report keeps.
+      (setq flymake-list-only-diagnostics nil)
+      (eglot-trx-diagnostics--refresh 'srv)
+      (should (equal (car sent) [(:uri "file:///p/a.py" :value "a2")]))
+      (should (= 1 (length (cdar flymake-list-only-diagnostics)))))))
 
 (ert-deftest eglot-trx-test-diagnostic-refresh ()
   (eglot-trx-test--with-config '((python-base-mode diagnostic-refresh))
@@ -1511,9 +1709,16 @@ Type checking: enabled\nErrors in this file: reported\n"))
                      (lambda (_ &rest caps)
                        (equal caps '(:workspace :textDocumentContent))))
                     ((symbol-function 'eglot-trx-jdtls--request)
-                     (lambda (_ method params)
+                     (lambda (_ method params &rest args)
+                       (should (eql (plist-get args :timeout)
+                                    eglot-trx-jdtls-class-file-timeout))
                        (push (cons method params) requests)
-                       '(:text "public final class String {}\n"))))
+                       '(:text "public final class String {}\n")))
+                    ((symbol-function 'jsonrpc-async-request)
+                     (lambda (_ method params &rest args)
+                       (push (cons method params) requests)
+                       (funcall (plist-get args :success-fn)
+                                '(:text "public final class String {}\n// 2\n")))))
             (let* ((file (eglot-uri-to-path uri))
                    (dir (file-name-directory file)))
               (should (equal (file-name-nondirectory file) "String.java"))
@@ -1541,13 +1746,33 @@ Type checking: enabled\nErrors in this file: reported\n"))
                       (should (equal requests
                                      `((:workspace/textDocumentContent
                                         :uri ,uri))))
+                      (goto-char 5)
                       (revert-buffer)
-                      (should (= 2 (length requests))))
+                      (should (= 2 (length requests)))
+                      (should (equal (buffer-string)
+                                     "public final class String {}\n// 2\n"))
+                      (should (= (point) 5))
+                      (should buffer-read-only)
+                      (should-not (buffer-modified-p)))
                   (kill-buffer buffer))))))
       (eglot-trx-jdtls--class-files-teardown)
       (eglot-trx-jdtls--delete-class-file-root))
     (should-not (advice-member-p #'eglot-trx-jdtls--uri-to-path
                                  'eglot-uri-to-path))))
+
+(ert-deftest eglot-trx-test-jdtls-class-file-failure ()
+  "A class file whose source cannot be fetched gets a note, not nothing."
+  (cl-letf (((symbol-function 'eglot-trx-jdtls--class-file-entry)
+             (lambda (_) (eglot-trx-jdtls--make-class-file :uri "jdt://x")))
+            ((symbol-function 'eglot-trx-jdtls--class-file-contents)
+             (lambda (_) (signal 'jsonrpc-error '("Timed out"))))
+            ((symbol-function 'message) #'ignore))
+    (with-temp-buffer
+      (setq buffer-file-name "/tmp/X.java")
+      (should (eglot-trx-jdtls--visit-class-file))
+      (should (string-search "Could not fetch" (buffer-string)))
+      (should-not (buffer-modified-p))
+      (setq buffer-file-name nil))))
 
 (ert-deftest eglot-trx-test-jdtls-choose-many ()
   (let ((items '((:name "a" :sel t) (:name "b" :sel :json-false)

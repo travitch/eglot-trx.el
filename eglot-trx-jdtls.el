@@ -127,9 +127,10 @@ buffer's project.  If EXTENSION, it must be enabled for that server."
 (see `eglot-trx-status')" extension))
     server))
 
-(defun eglot-trx-jdtls--request (server method params)
-  "Send request METHOD with PARAMS to SERVER; return the result."
-  (eglot--request server method params))
+(defun eglot-trx-jdtls--request (server method params &rest args)
+  "Send request METHOD with PARAMS to SERVER; return the result.
+ARGS are keyword arguments of `eglot--request', such as :timeout."
+  (apply #'eglot--request server method params args))
 
 (defun eglot-trx-jdtls--execute-command (server command &rest arguments)
   "Ask SERVER to execute its COMMAND with ARGUMENTS; return the result."
@@ -403,53 +404,110 @@ For `project-find-functions'."
               (server (eglot-trx-jdtls--entry-server entry)))
     (eglot--project server)))
 
+(defcustom eglot-trx-jdtls-class-file-timeout 60
+  "Seconds to wait for jdtls to send the source of a class file.
+Decompiling a large class can take a while.  Visiting a class file
+waits (\\[keyboard-quit] stops waiting); reverting its buffer does not."
+  :type 'number
+  :group 'eglot-trx)
+
+(defconst eglot-trx-jdtls--no-source
+  "// jdtls has no source for this class, and could not decompile it.\n"
+  "The text shown for a class file without source.")
+
+(defun eglot-trx-jdtls--class-file-request (entry)
+  "Return how to ask for the source of class file ENTRY, or nil.
+The value is (SERVER METHOD PARAMS EXTRACT), EXTRACT being a function
+returning the text in the result; nil if there is no server."
+  (when-let* ((server (eglot-trx-jdtls--entry-server entry)))
+    (let ((params `(:uri ,(eglot-trx-jdtls--class-file-uri entry))))
+      (if (eglot-trx-server-capable server :workspace :textDocumentContent)
+          (list server :workspace/textDocumentContent params
+                (lambda (result) (plist-get result :text)))
+        (list server :java/classFileContents params #'identity)))))
+
+(defun eglot-trx-jdtls--class-file-text (text)
+  "Return TEXT, a class file's source from jdtls, or a note if it is empty."
+  (if (and (stringp text) (not (string-empty-p text)))
+      text
+    eglot-trx-jdtls--no-source))
+
 (defun eglot-trx-jdtls--class-file-contents (entry)
   "Fetch the source of class file ENTRY from its server.
-Return a string, or nil if there is no server."
-  (when-let* ((server (eglot-trx-jdtls--entry-server entry)))
-    (let* ((uri (eglot-trx-jdtls--class-file-uri entry))
-           (text (if (eglot-trx-server-capable server :workspace
-                                               :textDocumentContent)
-                     (plist-get (eglot-trx-jdtls--request
-                                 server :workspace/textDocumentContent
-                                 `(:uri ,uri))
-                                :text)
-                   (eglot-trx-jdtls--request server :java/classFileContents
-                                             `(:uri ,uri)))))
-      (if (and (stringp text) (not (string-empty-p text)))
-          text
-        "// jdtls has no source for this class, and could not decompile it.\n"))))
+Return a string, or nil if there is no server.  Wait at most
+`eglot-trx-jdtls-class-file-timeout' seconds."
+  (when-let* ((request (eglot-trx-jdtls--class-file-request entry)))
+    (pcase-let ((`(,server ,method ,params ,extract) request))
+      (eglot-trx-jdtls--class-file-text
+       (funcall extract
+                (eglot-trx-jdtls--request
+                 server method params
+                 :timeout eglot-trx-jdtls-class-file-timeout))))))
 
 (defun eglot-trx-jdtls--visit-class-file ()
   "Insert the source of the class file being visited, if it is one.
-For `find-file-not-found-functions'."
+If it cannot be fetched, insert a note saying so; reverting the buffer
+tries again.  For `find-file-not-found-functions'."
   (when-let* ((entry (eglot-trx-jdtls--class-file-entry buffer-file-name)))
-    (condition-case err
-        (when-let* ((text (eglot-trx-jdtls--class-file-contents entry)))
-          (let ((inhibit-read-only t))
-            (erase-buffer)
-            (insert text))
-          (goto-char (point-min))
-          (set-buffer-modified-p nil)
-          t)
-      (error (message "eglot-trx: cannot fetch %s: %s"
-                      (eglot-trx-jdtls--class-file-uri entry)
-                      (error-message-string err))
-             nil))))
+    (let ((text
+           (condition-case err
+               (eglot-trx-jdtls--class-file-contents entry)
+             (error
+              (let ((uri (eglot-trx-jdtls--class-file-uri entry))
+                    (why (error-message-string err)))
+                (message "eglot-trx: cannot fetch %s: %s" uri why)
+                (format "// Could not fetch the source of this class: %s\n\
+// Revert the buffer (M-x revert-buffer) to try again.\n"
+                        why))))))
+      (when text
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (insert text))
+        (goto-char (point-min))
+        (set-buffer-modified-p nil)
+        t))))
+
+(defun eglot-trx-jdtls--replace-class-file-text (text pos)
+  "Replace the current buffer's text with TEXT, then go to POS."
+  (unless (equal text (buffer-substring-no-properties (point-min) (point-max)))
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (insert text))
+    (goto-char (min pos (point-max))))
+  (set-buffer-modified-p nil))
 
 (defun eglot-trx-jdtls--revert-class-file (&rest _)
   "Fetch the source of the class file in this buffer again.
-For `revert-buffer-function'."
-  (let ((entry (eglot-trx-jdtls--class-file-entry buffer-file-name))
-        (pos (point)))
-    (unless entry (user-error "Not a class file buffer"))
-    (let ((text (or (eglot-trx-jdtls--class-file-contents entry)
-                    (user-error "No jdtls server to fetch the class from")))
-          (inhibit-read-only t))
-      (erase-buffer)
-      (insert text)
-      (goto-char (min pos (point-max)))
-      (set-buffer-modified-p nil))))
+The request is asynchronous: the buffer keeps its text until the
+source arrives.  For `revert-buffer-function'."
+  (let* ((entry (or (eglot-trx-jdtls--class-file-entry buffer-file-name)
+                    (user-error "Not a class file buffer")))
+         (request (or (eglot-trx-jdtls--class-file-request entry)
+                      (user-error "No jdtls server to fetch the class from")))
+         (buffer (current-buffer))
+         (pos (point))
+         (name (buffer-name)))
+    (pcase-let ((`(,server ,method ,params ,extract) request))
+      (message "eglot-trx: fetching the source of %s..." name)
+      (jsonrpc-async-request
+       server method params
+       :success-fn
+       (lambda (result)
+         (when (buffer-live-p buffer)
+           (with-current-buffer buffer
+             (eglot-trx-jdtls--replace-class-file-text
+              (eglot-trx-jdtls--class-file-text (funcall extract result))
+              pos)))
+         (message "eglot-trx: fetching the source of %s...done" name))
+       :error-fn
+       (lambda (err)
+         (message "eglot-trx: cannot fetch the source of %s: %s"
+                  name (plist-get err :message)))
+       :timeout-fn
+       (lambda ()
+         (message "eglot-trx: no source for %s after %ss"
+                  name eglot-trx-jdtls-class-file-timeout))
+       :timeout eglot-trx-jdtls-class-file-timeout))))
 
 (defun eglot-trx-jdtls--setup-class-file-buffer ()
   "Make a class file buffer read-only and revertible.

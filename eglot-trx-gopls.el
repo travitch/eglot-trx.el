@@ -661,21 +661,31 @@ DEFAULT is shown as the default if it is a non-empty string."
   "Return a completion table of the entries of the lazy enum TYPE.
 SERVER finds them with interactive/listEnum, from what is typed: the
 table is in Eglot's completion category, so its entries are taken as
-the server gives them."
+the server gives them.  Typing while waiting for the server stops
+waiting, and the entries are asked for again for the next string."
   (let ((cache (make-hash-table :test #'equal)))
     (lambda (string pred action)
       (if (eq action 'metadata)
           '(metadata (category . eglot-capf))
         (let ((entries
-               (with-memoization (gethash string cache)
-                 (append (ignore-errors
-                           (eglot--request
-                            server :interactive/listEnum
-                            `(:source ,(plist-get type :source)
-                              ,@(and (plist-get type :config)
-                                     `(:config ,(plist-get type :config)))
-                              :query ,string)))
-                         nil))))
+               (let ((known (gethash string cache 'unknown)))
+                 (if (not (eq known 'unknown))
+                     known
+                   (let ((result
+                          (ignore-errors
+                            (eglot--request
+                             server :interactive/listEnum
+                             `(:source ,(plist-get type :source)
+                               ,@(and (plist-get type :config)
+                                      `(:config ,(plist-get type :config)))
+                               :query ,string)
+                             :cancel-on-input t
+                             :cancel-on-input-retval
+                             'eglot-trx-gopls--canceled))))
+                     ;; Not remembered if canceled.
+                     (if (eq result 'eglot-trx-gopls--canceled)
+                         nil
+                       (puthash string (append result nil) cache)))))))
           ;; The server already filtered them for STRING.
           (complete-with-action
            action

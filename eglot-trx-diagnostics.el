@@ -72,36 +72,76 @@
 (declare-function eglot-trx-ignores-server-ignored-p "eglot-trx-ignores-eglot"
                   (server file))
 
+(defvar eglot-trx-diagnostics--reports (make-hash-table :test #'eq
+                                                         :weakness 'key)
+  "The last workspace diagnostic reports stored, per server.
+Each value is a hash table from a file's path to (URI RESULT-ID
+. DIAGS), DIAGS being the Flymake diagnostics stored for it.  The
+result ids are sent back as previousResultIds, and a report of kind
+\"unchanged\" keeps DIAGS.")
+
+(defun eglot-trx-diagnostics--previous-result-ids (server)
+  "Return the previousResultIds to send to SERVER, a vector."
+  (let ((ids nil))
+    (when-let* ((table (gethash server eglot-trx-diagnostics--reports)))
+      (maphash (lambda (_path e)
+                 (when (cadr e)
+                   (push (list :uri (car e) :value (cadr e)) ids)))
+               table))
+    (vconcat ids)))
+
+(defun eglot-trx-diagnostics--visited-paths (server)
+  "Return a hash table of the files visited in buffers SERVER manages."
+  (let ((table (make-hash-table :test #'equal)))
+    (dolist (b (eglot--managed-buffers server))
+      (with-current-buffer b
+        (when buffer-file-name (puthash buffer-file-name t table))
+        (when-let* ((file (car eglot--TextDocumentIdentifier-cache)))
+          (puthash file t table))))
+    table))
+
 (defun eglot-trx-diagnostics--store (server reports)
   "Store workspace diagnostic REPORTS from SERVER for Flymake.
 Diagnostics for files visited in a buffer managed by SERVER are left
 to Eglot, and those for files the `ignores' extension ignores are
-dropped.  Return the number of diagnostics stored."
-  (let ((old (cl-remove-if-not
-              (lambda (e) (eglot-trx-diagnostics--server-key-p (car e) server))
-              flymake-list-only-diagnostics))
+dropped.  A report of kind \"unchanged\" keeps the diagnostics stored
+for its file before.  Return the number of diagnostics stored."
+  (let ((visited (eglot-trx-diagnostics--visited-paths server))
+        (previous (gethash server eglot-trx-diagnostics--reports))
+        (table (make-hash-table :test #'equal))
         (new nil)
         (count 0))
     (cl-loop
      for report across reports
-     for path = (expand-file-name (eglot-uri-to-path (plist-get report :uri)))
-     unless (or (eglot--find-buffer-visiting server path)
+     for uri = (plist-get report :uri)
+     for path = (expand-file-name (eglot-uri-to-path uri))
+     unless (or (gethash path visited)
                 (and (fboundp 'eglot-trx-ignores-server-ignored-p)
                      (eglot-trx-ignores-server-ignored-p server path)))
-     do (pcase (plist-get report :kind)
-          ("full"
-           (let ((diags (plist-get report :items)))
-             (when (cl-plusp (length diags))
-               (cl-incf count (length diags))
-               (push (cons (propertize path 'eglot--server server)
-                           (eglot-trx-diagnostics--to-flymake path diags))
-                     new))))
-          ("unchanged"
-           (when-let* ((e (assoc path old)))
-             (cl-incf count (length (cdr e)))
-             (push e new)))))
+     do (let ((diags
+               (pcase (plist-get report :kind)
+                 ("full"
+                  (let ((items (plist-get report :items)))
+                    (and (cl-plusp (length items))
+                         (eglot-trx-diagnostics--to-flymake path items))))
+                 ("unchanged"
+                  (if-let* ((e (and previous (gethash path previous))))
+                      (cddr e)
+                    (cdr (assoc path flymake-list-only-diagnostics))))
+                 (_ 'skip))))
+          (unless (eq diags 'skip)
+            (puthash path (cons uri (cons (plist-get report :resultId) diags))
+                     table)
+            (when diags
+              (cl-incf count (length diags))
+              (push (cons (propertize path 'eglot--server server) diags)
+                    new)))))
+    (puthash server table eglot-trx-diagnostics--reports)
     (setq flymake-list-only-diagnostics
-          (nconc new (cl-set-difference flymake-list-only-diagnostics old)))
+          (nconc new (cl-remove-if
+                      (lambda (e)
+                        (eglot-trx-diagnostics--server-key-p (car e) server))
+                      flymake-list-only-diagnostics)))
     count))
 
 (defcustom eglot-trx-workspace-diagnostics-timeout 60
@@ -130,7 +170,8 @@ request to SERVER is already in flight."
         (jsonrpc-async-request
          server :workspace/diagnostic
          `(,@(and identifier `(:identifier ,identifier))
-           :previousResultIds [])
+           :previousResultIds
+           ,(eglot-trx-diagnostics--previous-result-ids server))
          :success-fn
          (lambda (result)
            (done)

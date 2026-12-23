@@ -521,7 +521,7 @@ before its constructors and methods, which have their own."
              (condition-case err
                  (funcall done 'ok
                           (when-let* ((part (eglot-trx-docview-go-pkgsite-extract
-                                             (eglot-trx-docview-parse-html body)
+                                             (eglot-trx-docview-parse-html body url)
                                              symbol)))
                             (list :url url :package package :version version
                                   :symbol symbol :dom part)))

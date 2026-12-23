@@ -290,5 +290,23 @@ appends its prompt to the list `prompts', which BODY can read."
                        (concat "  " (propertize "[Interface] fmt.Stringer"
                                                 'face 'completions-annotations))))))))
 
+(ert-deftest eglot-trx-gopls-test-enum-table-canceled ()
+  "Lazy enum queries stop on input, and canceled ones are not remembered."
+  (let ((queries nil) (canceled t))
+    (cl-letf (((symbol-function 'eglot--request)
+               (lambda (_server _method params &rest args)
+                 (push (plist-get params :query) queries)
+                 (should (plist-get args :cancel-on-input))
+                 (if canceled
+                     (plist-get args :cancel-on-input-retval)
+                   [(:value "fmt.Stringer")]))))
+      (let ((table (eglot-trx-gopls--enum-table
+                    'server '(:kind "lazyEnum" :source "workspaceSymbol"))))
+        (should-not (all-completions "Str" table))
+        (setq canceled nil)
+        (should (equal (all-completions "Str" table) '("fmt.Stringer")))
+        (all-completions "Str" table)
+        (should (equal queries '("Str" "Str")))))))
+
 (provide 'eglot-trx-gopls-test)
 ;;; eglot-trx-gopls-test.el ends here

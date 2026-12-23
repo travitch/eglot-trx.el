@@ -135,8 +135,7 @@ PARSE is called in a buffer holding the contents."
   "Return the index of document META: last name component to entries.
 Each entry is (NORMALIZED-NAME . ENTRY), ENTRY an alist with `name',
 `path' and `type'."
-  (let ((file (expand-file-name (concat (alist-get 'slug meta) "/index")
-                                (eglot-trx-docview-devdocs--dir))))
+  (let ((file (eglot-trx-docview-devdocs--index-file meta)))
     (eglot-trx-docview-devdocs--cached
      file
      (lambda ()
@@ -149,6 +148,101 @@ Each entry is (NORMALIZED-NAME . ENTRY), ENTRY an alist with `name',
                                      name)
                                     table)))
          table)))))
+
+(defcustom eglot-trx-docview-devdocs-preload-delay 3
+  "Idle seconds after which the DevDocs indexes are read ahead of time.
+Reading the index of a document, which can be megabytes, takes a
+moment.  When `eglot-trx-docview-mode' is turned on in a buffer that
+searches DevDocs documents, the indexes of those documents not read
+yet are read once Emacs has been idle this long, one per idle period.
+If nil, an index is read when it is first searched."
+  :type '(choice (const :tag "When first searched" nil)
+                 (number :tag "Idle seconds"))
+  :group 'eglot-trx-docview)
+
+(defun eglot-trx-docview-devdocs--index-file (meta)
+  "Return the index file of document META."
+  (expand-file-name (concat (alist-get 'slug meta) "/index")
+                    (eglot-trx-docview-devdocs--dir)))
+
+(defun eglot-trx-docview-devdocs--index-loaded-p (meta)
+  "Non-nil if the index of document META has been read and is current."
+  (let* ((file (eglot-trx-docview-devdocs--index-file meta))
+         (cached (gethash file eglot-trx-docview-devdocs--cache)))
+    (and cached
+         (equal (car cached)
+                (file-attribute-modification-time (file-attributes file))))))
+
+(defvar eglot-trx-docview-devdocs--preload-buffers nil
+  "Buffers whose documents' indexes are to be read ahead of time.")
+
+(defvar eglot-trx-docview-devdocs--preload-queue nil
+  "Documents (metadata) whose indexes are to be read ahead of time.")
+
+(defvar eglot-trx-docview-devdocs--preload-timer nil
+  "The idle timer reading DevDocs indexes ahead of time, or nil.")
+
+(defun eglot-trx-docview-devdocs--preload-schedule (&optional again)
+  "Arm the idle timer reading indexes ahead of time, unless it is armed.
+If AGAIN, it is to run in the current idle period, if Emacs is idle."
+  (when (and eglot-trx-docview-devdocs-preload-delay
+             (not eglot-trx-docview-devdocs--preload-timer))
+    (setq eglot-trx-docview-devdocs--preload-timer
+          (run-with-idle-timer
+           (if-let* ((idle (and again (current-idle-time))))
+               (time-add idle 0.2)
+             eglot-trx-docview-devdocs-preload-delay)
+           nil #'eglot-trx-docview-devdocs--preload-step))))
+
+(defun eglot-trx-docview-devdocs--preload-cancel ()
+  "Stop reading DevDocs indexes ahead of time."
+  (when eglot-trx-docview-devdocs--preload-timer
+    (cancel-timer eglot-trx-docview-devdocs--preload-timer))
+  (setq eglot-trx-docview-devdocs--preload-timer nil
+        eglot-trx-docview-devdocs--preload-buffers nil
+        eglot-trx-docview-devdocs--preload-queue nil))
+
+(defun eglot-trx-docview-devdocs--preload-step ()
+  "Read one index ahead of time, and schedule reading the next."
+  (setq eglot-trx-docview-devdocs--preload-timer nil)
+  ;; The buffers' documents, first.
+  (dolist (buffer (prog1 eglot-trx-docview-devdocs--preload-buffers
+                    (setq eglot-trx-docview-devdocs--preload-buffers nil)))
+    (when (buffer-live-p buffer)
+      (dolist (meta (ignore-errors
+                      (with-current-buffer buffer
+                        (eglot-trx-docview-devdocs--docs))))
+        (unless (cl-find (alist-get 'slug meta)
+                         eglot-trx-docview-devdocs--preload-queue
+                         :key (lambda (m) (alist-get 'slug m))
+                         :test #'equal)
+          (setq eglot-trx-docview-devdocs--preload-queue
+                (append eglot-trx-docview-devdocs--preload-queue
+                        (list meta)))))))
+  (while (and eglot-trx-docview-devdocs--preload-queue
+              (eglot-trx-docview-devdocs--index-loaded-p
+               (car eglot-trx-docview-devdocs--preload-queue)))
+    (pop eglot-trx-docview-devdocs--preload-queue))
+  (when-let* ((meta (pop eglot-trx-docview-devdocs--preload-queue)))
+    (with-demoted-errors "eglot-trx-docview-devdocs: %S"
+      (eglot-trx-docview-devdocs--index meta))
+    (when eglot-trx-docview-devdocs--preload-queue
+      (eglot-trx-docview-devdocs--preload-schedule t))))
+
+(defun eglot-trx-docview-devdocs--preload-maybe ()
+  "Read the indexes of this buffer's documents ahead of time, if apt.
+For `eglot-trx-docview-mode-hook'."
+  (if (not eglot-trx-docview-mode)
+      (setq eglot-trx-docview-devdocs--preload-buffers
+            (delq (current-buffer) eglot-trx-docview-devdocs--preload-buffers))
+    (when (and eglot-trx-docview-devdocs-preload-delay
+               (memq 'devdocs (eglot-trx-docview--buffer-sources))
+               (file-directory-p (eglot-trx-docview-devdocs--dir)))
+      (cl-pushnew (current-buffer) eglot-trx-docview-devdocs--preload-buffers)
+      (eglot-trx-docview-devdocs--preload-schedule))))
+
+(add-hook 'eglot-trx-docview-mode-hook
+          #'eglot-trx-docview-devdocs--preload-maybe)
 
 (defun eglot-trx-docview-devdocs--matches (index name)
   "Return the entries of INDEX that NAME designates."
@@ -188,7 +282,8 @@ entries that matched."
     (eglot-trx-docview-parse-html
      (with-temp-buffer
        (insert-file-contents file)
-       (buffer-string)))))
+       (buffer-string))
+     file)))
 
 (defun eglot-trx-docview-devdocs--extract (dom fragment)
   "Return the part of page DOM to show for FRAGMENT, or nil for all."
@@ -198,13 +293,20 @@ entries that matched."
        (eglot-trx-docview-page-top dom)
        dom)))
 
+(defun eglot-trx-docview-devdocs--key (payload)
+  "Return the key of the DevDocs PAYLOAD: which entry it shows."
+  (list (alist-get 'slug (plist-get payload :meta))
+        (alist-get 'path (plist-get payload :entry))))
+
 (defun eglot-trx-docview-devdocs--request (subject done)
-  "Look up SUBJECT in the buffer's documents, then call DONE."
+  "Look up SUBJECT in the buffer's documents, then call DONE.
+If the entry found is the one shown, its page is not read again."
   (let ((docs (eglot-trx-docview-devdocs--docs)))
     (if (null docs)
         (progn (funcall done 'ok nil) nil)
       ;; Reading an index takes a moment the first time: not now.
       (let ((buffer (current-buffer))
+            (shown eglot-trx-docview-current-key)
             (timer nil))
         (setq timer
               (run-with-timer
@@ -222,12 +324,18 @@ entries that matched."
                                      (page (substring
                                             path 0 (string-search "#" path)))
                                      (fragment
-                                      (eglot-trx-docview-url-fragment path)))
-                          (list :meta meta :entry entry :count count
-                                :dom (eglot-trx-docview-devdocs--extract
-                                      (eglot-trx-docview-devdocs--page
-                                       meta page)
-                                      fragment)))))
+                                      (eglot-trx-docview-url-fragment path))
+                                     (payload (list :meta meta :entry entry
+                                                    :count count)))
+                          (if (and shown
+                                   (equal shown (eglot-trx-docview-devdocs--key
+                                                 payload)))
+                              payload
+                            (nconc payload
+                                   (list :dom (eglot-trx-docview-devdocs--extract
+                                               (eglot-trx-docview-devdocs--page
+                                                meta page)
+                                               fragment)))))))
                    (error (funcall done 'error (error-message-string err)))))))
         (lambda () (cancel-timer timer))))))
 
@@ -256,9 +364,7 @@ entries that matched."
  :order 30
  :delay 0.2
  :request #'eglot-trx-docview-devdocs--request
- :key (lambda (payload)
-        (list (alist-get 'slug (plist-get payload :meta))
-              (alist-get 'path (plist-get payload :entry))))
+ :key #'eglot-trx-docview-devdocs--key
  :render #'eglot-trx-docview-devdocs--render)
 
 (provide 'eglot-trx-docview-devdocs)

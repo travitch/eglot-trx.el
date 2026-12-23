@@ -242,6 +242,10 @@ PROPS is a property list:
   `eglot-trx-docview-fill-width' bound to the width to fill to.
 `:key', if non-nil, is a function of the payload; when two consecutive
   payloads have `equal' keys, the previous body is reused unrendered.
+  While `:request' runs, `eglot-trx-docview-current-key' is the key
+  of the body shown, so that a request that can tell its payload's
+  key cheaply can skip reading and parsing a page: it may then pass
+  DONE any payload with that key, which is not rendered.
 `:empty-policy' is what an empty answer does to the section: `hide'
   (the default) removes it; `keep-dimmed' keeps the previous body,
   dimmed, with the note \"none here\".
@@ -250,6 +254,12 @@ Return NAME."
   (puthash name (apply #'eglot-trx-docview--make-source :name name props)
            eglot-trx-docview--sources)
   name)
+
+(defvar eglot-trx-docview-current-key nil
+  "While a source's `:request' runs, the key of the body it shows.
+That is the `:key' of the payload last rendered in the section, or nil
+if the section shows nothing or no up-to-date body.  See
+`eglot-trx-docview-define-source'.")
 
 (defun eglot-trx-docview--source (name)
   "Return the source named NAME, or signal an error."
@@ -693,10 +703,16 @@ If IMMEDIATELY, request without waiting for the sources' delays."
                      (save-excursion
                        (goto-char (eglot-trx-docview--view-marker view))
                        (condition-case err
-                           (setq inner (funcall
-                                        (eglot-trx-docview-source-request
-                                         source)
-                                        subject done))
+                           (let ((eglot-trx-docview-current-key
+                                  (and (eq (eglot-trx-docview--section-status
+                                            section)
+                                           'ok)
+                                       (eglot-trx-docview--section-key
+                                        section))))
+                             (setq inner (funcall
+                                          (eglot-trx-docview-source-request
+                                           source)
+                                          subject done)))
                          (error (funcall done 'error
                                          (error-message-string err))))))))))))
       ;; DONE may already have run, synchronously.
@@ -1334,12 +1350,21 @@ It is created again if the backend or file setting changed."
 (defvar eglot-trx-docview--fontified (make-hash-table :test #'equal)
   "Fontified code by (MODE . CODE); the value is nil if that failed.")
 
+(defconst eglot-trx-docview--parsed-max 4
+  "The most parsed pages kept in `eglot-trx-docview--parsed'.
+Parsed pages take several times the memory of their HTML.")
+
+(defvar eglot-trx-docview--parsed nil
+  "The pages parsed most recently, most recent first.
+Each element is (KEY HTML . DOM), for `eglot-trx-docview-parse-html'.")
+
 (defun eglot-trx-docview-clear-cache ()
   "Forget the fetched documents and failures, to fetch them again.
-Also forget the fontified code examples."
+Also forget the fontified code examples and parsed pages."
   (interactive)
   (eglot-trx-cache-clear (eglot-trx-docview--cache-store))
   (clrhash eglot-trx-docview--fontified)
+  (setq eglot-trx-docview--parsed nil)
   (message "Documentation cache cleared"))
 
 (defvar eglot-trx-docview--inflight (make-hash-table :test #'equal)
@@ -1566,11 +1591,30 @@ Relative links resolve against the URL BASE."
            dom)))
       (string-trim (buffer-string)))))
 
-(defun eglot-trx-docview-parse-html (html)
-  "Return the DOM of the string HTML."
-  (with-temp-buffer
-    (insert html)
-    (libxml-parse-html-region (point-min) (point-max))))
+(defun eglot-trx-docview-parse-html (html &optional key)
+  "Return the DOM of the string HTML.
+If KEY (such as the page's URL) is non-nil, the DOM is cached: the
+last few pages parsed with a key are kept, and parsed again only when
+their HTML changes.  The value is then a fresh copy of the DOM, which
+the caller may modify."
+  (cl-flet ((parse ()
+              (with-temp-buffer
+                (insert html)
+                (libxml-parse-html-region (point-min) (point-max)))))
+    (if (null key)
+        (parse)
+      (let ((entry (assoc key eglot-trx-docview--parsed)))
+        (if (and entry (equal (cadr entry) html))
+            (setq eglot-trx-docview--parsed
+                  (cons entry (delq entry eglot-trx-docview--parsed)))
+          (setq entry (cons key (cons html (parse))))
+          (setq eglot-trx-docview--parsed
+                (cons entry (delq (assoc key eglot-trx-docview--parsed)
+                                  eglot-trx-docview--parsed)))
+          (when-let* ((tail (nthcdr (1- eglot-trx-docview--parsed-max)
+                                    eglot-trx-docview--parsed)))
+            (setcdr tail nil)))
+        (copy-tree (cddr entry))))))
 
 (defun eglot-trx-docview-render-markdown (markdown)
   "Return the string MARKDOWN rendered as Eglot renders hover text."

@@ -636,6 +636,80 @@
       (should-not (string-search "Return True" text)))
     (should-not (eglot-trx-docview-test--devdocs #'python-mode '("nothing")))))
 
+(ert-deftest eglot-trx-docview-test-devdocs-shown ()
+  "The page of the entry shown is not read again."
+  (eglot-trx-docview-test--with-devdocs
+    (with-temp-buffer
+      (delay-mode-hooks (python-mode))
+      (let ((reads 0)
+            (page (symbol-function 'eglot-trx-docview-devdocs--page))
+            result)
+        (cl-letf (((symbol-function 'eglot-trx-docview-devdocs--page)
+                   (lambda (&rest args) (cl-incf reads) (apply page args))))
+          (cl-flet ((request ()
+                      (setq result nil)
+                      (eglot-trx-docview-devdocs--request
+                       (list :names '("os.path.join"))
+                       (lambda (status payload)
+                         (setq result (cons status payload))))
+                      (eglot-trx-docview-test--settle (lambda () result))))
+            (request)
+            (should (plist-get (cdr result) :dom))
+            (should (= reads 1))
+            (let ((eglot-trx-docview-current-key
+                   (eglot-trx-docview-devdocs--key (cdr result))))
+              (request))
+            (should (eq (car result) 'ok))
+            (should (equal (alist-get 'name (plist-get (cdr result) :entry))
+                           "os.path.join()"))
+            (should-not (plist-get (cdr result) :dom))
+            (should (= reads 1))
+            ;; Another entry shown: read.
+            (let ((eglot-trx-docview-current-key '("python~3.14" "other")))
+              (request))
+            (should (plist-get (cdr result) :dom))
+            (should (= reads 2))))))))
+
+(ert-deftest eglot-trx-docview-test-devdocs-preload ()
+  "The indexes of a buffer's documents are read ahead of time, once."
+  (eglot-trx-docview-test--with-devdocs
+    (let ((eglot-trx-docview-devdocs--cache (make-hash-table :test #'equal))
+          (eglot-trx-docview-devdocs--preload-buffers nil)
+          (eglot-trx-docview-devdocs--preload-queue nil)
+          (eglot-trx-docview-devdocs--preload-timer nil)
+          (eglot-trx-docview-devdocs-preload-delay 3600)
+          (docs nil))
+      (unwind-protect
+          (with-temp-buffer
+            (delay-mode-hooks (python-mode))
+            (eglot-trx-docview-mode 1)
+            (should eglot-trx-docview-devdocs--preload-timer)
+            (setq docs (eglot-trx-docview-devdocs--docs))
+            (should-not (cl-some #'eglot-trx-docview-devdocs--index-loaded-p
+                                 docs))
+            ;; One index per idle period.
+            (cancel-timer eglot-trx-docview-devdocs--preload-timer)
+            (eglot-trx-docview-devdocs--preload-step)
+            (should (eglot-trx-docview-devdocs--index-loaded-p (car docs)))
+            (should-not (eglot-trx-docview-devdocs--index-loaded-p (cadr docs)))
+            (should eglot-trx-docview-devdocs--preload-timer)
+            (cancel-timer eglot-trx-docview-devdocs--preload-timer)
+            (eglot-trx-docview-devdocs--preload-step)
+            (should (cl-every #'eglot-trx-docview-devdocs--index-loaded-p docs))
+            (should-not eglot-trx-docview-devdocs--preload-timer)
+            ;; Loaded indexes are not read again.
+            (eglot-trx-docview-mode -1)
+            (eglot-trx-docview-mode 1)
+            (cancel-timer eglot-trx-docview-devdocs--preload-timer)
+            (let ((reads 0))
+              (cl-letf (((symbol-function 'eglot-trx-docview-devdocs--index)
+                         (lambda (_) (cl-incf reads))))
+                (eglot-trx-docview-devdocs--preload-step))
+              (should (= reads 0)))
+            (should-not eglot-trx-docview-devdocs--preload-timer)
+            (eglot-trx-docview-mode -1))
+        (eglot-trx-docview-devdocs--preload-cancel)))))
+
 (ert-deftest eglot-trx-docview-test-devdocs-rust ()
   "Rust entries: a method, and an item's page top."
   (eglot-trx-docview-test--with-devdocs
@@ -779,6 +853,68 @@ of the vector" text)))
       (should-not (eglot-trx-docview-test--docs-rs
                    (list :web web :local redirect))))
     (should-not (eglot-trx-docview-test--docs-rs nil))))
+
+(ert-deftest eglot-trx-docview-test-docs-rs-shown ()
+  "A local rustdoc page shown, unchanged, is not read again."
+  (let* ((dir (expand-file-name "rustdoc/demo" eglot-trx-docview-test--fixtures))
+         (local (concat "file://" dir "/inner/struct.Thing.html#method.new"))
+         (docs (list :web "https://docs.rs/demo/1.0.0/demo/struct.Thing.html"
+                     :local local))
+         (eglot-trx-docview-network nil)
+         (eglot-trx-docview--cache (eglot-trx-cache-memory-create))
+         (fetches 0)
+         (fetch (symbol-function 'eglot-trx-docview-fetch))
+         result)
+    (cl-letf (((symbol-function 'eglot-trx-docview-fetch)
+               (lambda (&rest args) (cl-incf fetches) (apply fetch args))))
+      (eglot-trx-docview-rust--request
+       (list :external-docs docs)
+       (lambda (status payload) (setq result (cons status payload))))
+      (should (plist-get (cdr result) :dom))
+      (should (= fetches 2))            ; The redirection, and the page.
+      (let ((eglot-trx-docview-current-key (plist-get (cdr result) :source)))
+        (eglot-trx-docview-rust--request
+         (list :external-docs docs)
+         (lambda (status payload) (setq result (cons status payload)))))
+      (should (= fetches 2))
+      (should (eq (car result) 'ok))
+      (should-not (plist-get (cdr result) :dom))
+      (should (equal (plist-get (cdr result) :source)
+                     (eglot-trx-docview-rust--source-key local))))))
+
+;;;; Parsed pages
+
+(ert-deftest eglot-trx-docview-test-parse-cache ()
+  "Parsed pages are cached by key until their HTML changes; copies are given."
+  (let ((eglot-trx-docview--parsed nil)
+        (parses 0)
+        (parse (symbol-function 'libxml-parse-html-region)))
+    (cl-letf (((symbol-function 'libxml-parse-html-region)
+               (lambda (&rest args) (cl-incf parses) (apply parse args))))
+      (let ((a (eglot-trx-docview-parse-html "<p id=x>one</p>" "u")))
+        (should (= parses 1))
+        ;; The caller may modify its copy.
+        (dom-remove-node a (car (dom-by-id a "x")))
+        (let ((b (eglot-trx-docview-parse-html
+                  (copy-sequence "<p id=x>one</p>") "u")))
+          (should (= parses 1))
+          (should (dom-by-id b "x"))))
+      ;; Changed HTML is parsed again.
+      (should (dom-by-id (eglot-trx-docview-parse-html "<p id=y>two</p>" "u")
+                         "y"))
+      (should (= parses 2))
+      (should (= 1 (length eglot-trx-docview--parsed)))
+      ;; Without a key, nothing is cached.
+      (eglot-trx-docview-parse-html "<p>three</p>")
+      (should (= 1 (length eglot-trx-docview--parsed)))
+      ;; The cache is bounded, the least recently used page going first.
+      (dotimes (i (1+ eglot-trx-docview--parsed-max))
+        (eglot-trx-docview-parse-html "<p>page</p>" (format "k%d" i)))
+      (should (= eglot-trx-docview--parsed-max
+                 (length eglot-trx-docview--parsed)))
+      (should-not (assoc "u" eglot-trx-docview--parsed))
+      (should (assoc (format "k%d" eglot-trx-docview--parsed-max)
+                     eglot-trx-docview--parsed)))))
 
 ;;;; Java
 
@@ -1108,7 +1244,8 @@ of the vector" text)))
          (parse (symbol-function 'eglot-trx-docview-parse-html)))
     (unwind-protect
         (cl-letf (((symbol-function 'eglot-trx-docview-parse-html)
-                   (lambda (html) (cl-incf parses) (funcall parse html))))
+                   (lambda (html &rest args)
+                     (cl-incf parses) (apply parse html args))))
           (copy-directory modern dir nil t t)
           (let ((first (eglot-trx-docview-test--javadoc frob)))
             (should (string-search "Frobs a string." (cdr first)))
@@ -1251,6 +1388,78 @@ of the vector" text)))
         (should (equal (plist-get result :module) "attr._make"))
         (should (equal (plist-get result :distribution) "attrs"))
         (should (equal (plist-get result :distribution-version) "26.1.0"))))))
+
+(ert-deftest eglot-trx-docview-test-python-distribution-lazy ()
+  "Only the dist-info files needed are read; the site is checked rarely."
+  (eglot-trx-docview-test--with-site site
+    (let ((eglot-trx-docview-python--dist-cache (make-hash-table :test #'equal))
+          (records 0) (tops 0) (stats 0)
+          (record (symbol-function 'eglot-trx-docview-python--record-tops))
+          (top-level (symbol-function 'eglot-trx-docview-python--top-level))
+          (attributes (symbol-function 'file-attributes)))
+      (cl-letf (((symbol-function 'eglot-trx-docview-python--record-tops)
+                 (lambda (dir) (cl-incf records) (funcall record dir)))
+                ((symbol-function 'eglot-trx-docview-python--top-level)
+                 (lambda (dir) (cl-incf tops) (funcall top-level dir)))
+                ((symbol-function 'file-attributes)
+                 (lambda (file &rest args)
+                   (when (equal file site) (cl-incf stats))
+                   (apply attributes file args))))
+        ;; PyYAML has a top_level.txt: no RECORD is read.
+        (should (equal (eglot-trx-docview-python-distribution site "yaml")
+                       '("PyYAML" . "6.0")))
+        (should (= records 0))
+        ;; attrs is named like the module: read first.
+        (should (equal (eglot-trx-docview-python-distribution site "attrs")
+                       '("attrs" . "26.1.0")))
+        (should (= records 1))
+        (should (= tops 2))
+        ;; Known now.
+        (should (equal (eglot-trx-docview-python-distribution site "attr")
+                       '("attrs" . "26.1.0")))
+        (should-not (eglot-trx-docview-python-distribution site "numpy"))
+        (should (= records 1))
+        (should (= tops 2))
+        (should (= stats 1))
+        ;; A new installation is seen once the site is checked again.
+        (make-directory (expand-file-name "numpy-3.0.dist-info" site))
+        (with-temp-file (expand-file-name "numpy-3.0.dist-info/top_level.txt"
+                                          site)
+          (insert "numpy\n"))
+        (set-file-times site (time-add (current-time) 10))
+        (should-not (eglot-trx-docview-python-distribution site "numpy"))
+        (let ((eglot-trx-docview-python-site-check-interval 0))
+          (should (equal (eglot-trx-docview-python-distribution site "numpy")
+                         '("numpy" . "3.0"))))
+        (should (= stats 2))
+        ;; Only numpy's dist-info was read.
+        (should (= tops 3))
+        (should (= records 1))))))
+
+(ert-deftest eglot-trx-docview-test-pypi-description ()
+  "Long descriptions are cut, and rendered descriptions remembered."
+  (let ((eglot-trx-docview-python--descriptions nil)
+        (eglot-trx-docview-pypi-description-max 10)
+        (renders 0)
+        (render (symbol-function 'eglot-trx-docview-render-markdown)))
+    (cl-letf (((symbol-function 'eglot-trx-docview-render-markdown)
+               (lambda (md) (cl-incf renders) (funcall render md))))
+      (let* ((info '(:name "p" :version "1" :description "0123456789abcdef"
+                     :description_content_type "text/markdown"))
+             (text (substring-no-properties
+                    (eglot-trx-docview-python--pypi-render info))))
+        (should (string-search "0123456789" text))
+        (should-not (string-search "abc" text))
+        (should (string-search "cut at 10 of 16" text))
+        (should (equal (substring-no-properties
+                        (eglot-trx-docview-python--pypi-render info))
+                       text))
+        (should (= renders 1))
+        (dotimes (i (1+ eglot-trx-docview-python--descriptions-max))
+          (eglot-trx-docview-python--pypi-render
+           (plist-put (copy-sequence info) :version (format "v%d" i))))
+        (should (= (length eglot-trx-docview-python--descriptions)
+                   eglot-trx-docview-python--descriptions-max))))))
 
 (ert-deftest eglot-trx-docview-test-pypi ()
   "The `pypi' source fetches the distribution's metadata and renders it."

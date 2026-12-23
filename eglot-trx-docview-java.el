@@ -684,10 +684,12 @@ description of the class."
 
 ;;;; The `javadoc' source
 
-(defun eglot-trx-docview-java--payload (javadoc html url where)
+(defun eglot-trx-docview-java--payload (javadoc html url where &optional key)
   "Return the payload for page HTML, documenting JAVADOC, or nil.
-URL is the base for links; WHERE describes where the page is."
-  (let ((dom (eglot-trx-docview-parse-html html)))
+URL is the base for links; WHERE describes where the page is.  KEY,
+if non-nil, identifies the page, whose parse is then cached (see
+`eglot-trx-docview-parse-html')."
+  (let ((dom (eglot-trx-docview-parse-html html key)))
     (when-let* ((found (eglot-trx-docview-java-extract dom javadoc)))
       (list :url url :anchor (car found) :where where
             :dom (eglot-trx-docview-prune (cdr found))))))
@@ -725,6 +727,8 @@ cached.  Return a function that cancels the request, or nil."
                             (finish 'ok (eglot-trx-docview-java--payload
                                          javadoc body web
                                          (eglot-trx-docview-java--describe-url
+                                          web)
+                                         (eglot-trx-docview--strip-fragment
                                           web)))
                           (error (finish 'error
                                          (error-message-string err))))))))))
@@ -738,7 +742,11 @@ cached.  Return a function that cancels the request, or nil."
                                (pcase place
                                  (`(file ,file) (concat "file://" file))
                                  (_ web))
-                               where)))
+                               where
+                               ;; The page, wherever it is.
+                               (cons place
+                                     (and web (eglot-trx-docview--strip-fragment
+                                               web))))))
                  (eglot-trx-docview-java--cache-put key (list payload))
                  (finish 'ok payload))
              (error (finish 'error (error-message-string err)))))

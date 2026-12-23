@@ -176,8 +176,11 @@ Notes:
   initialization options, so restart a running server (=M-x
   eglot-reconnect=). They are merged with your own options, which win.
 - Class files are shown from a private temporary directory; nothing is
-  written there, the source is fetched from jdtls when the file is visited,
-  and =g= (~revert-buffer~) fetches it again. Whether you see the real
+  written there, the source is fetched from jdtls when the file is visited
+  (waiting at most ~eglot-trx-jdtls-class-file-timeout~, 60 seconds; =C-g=
+  stops waiting, and a failure leaves a note in the buffer), and =g=
+  (~revert-buffer~) fetches it again in the background, the buffer keeping
+  its text until the source arrives. Whether you see the real
   source or decompiled code depends on jdtls finding a source jar, and on
   its =java.contentProvider.preferred= setting. Remove any =jdt://= handler
   of your own from ~file-name-handler-alist~.

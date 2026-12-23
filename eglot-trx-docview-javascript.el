@@ -1128,7 +1128,8 @@ Return DOM."
      "\n\n"
      (eglot-trx-docview-render-html
       (eglot-trx-docview-javascript--prune
-       (eglot-trx-docview-parse-html (eglot-trx-docview-javascript-mdn-html doc))
+       (eglot-trx-docview-parse-html (eglot-trx-docview-javascript-mdn-html doc)
+                                     url)
        '("example-header"))
       url))))
 

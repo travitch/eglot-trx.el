@@ -290,6 +290,30 @@ Set ~eglot-trx-docview-network~ to nil to never fetch: ~docs-rs~ and ~javadoc~
 then use only local documentation, ~npm~ only installed packages, and ~pypi~,
 ~mdn~, ~nodejs~ and ~pkg-go-dev~ only the cache.
 
+** Sandbox
+
+HTML is parsed in a separate Emacs process, so that a page exploiting a bug of
+the parser (libxml2) does not get at yours. The process has no network access,
+sees Emacs's installation and system libraries but not your home directory
+(unless Emacs is installed there: then only those directories), and can't write
+files. ~eglot-trx-sandbox-backend~ chooses how it is confined:
+
+- ~auto~ (default): by operating system, ~bwrap~ on Linux, ~sandbox-exec~ on
+  macOS. On Windows there is no sandbox, and a warning says so once per session.
+  On other systems parsing fails until you choose ~none~.
+- ~bwrap~: [[https://github.com/containers/bubblewrap][bubblewrap]], from the package =bubblewrap= of most distributions. If it
+  is not installed, sections that need HTML show an error saying so.
+- ~sandbox-exec~: comes with macOS.
+- ~none~: a separate process, but not confined.
+
+If Emacs needs libraries in unusual places to start, add them to
+~eglot-trx-sandbox-extra-paths~. The process is stopped if it takes more than
+~eglot-trx-sandbox-timeout~ seconds (10), and when not used for
+~eglot-trx-sandbox-idle-timeout~ seconds (60).
+
+Only HTML parsing is sandboxed: fetching pages, parsing JSON and highlighting
+code examples (with tree-sitter, in tree-sitter modes) happen in your Emacs.
+
 ** Writing sources
 
 ~eglot-trx-docview-define-source~ defines a source by a request function
@@ -297,8 +321,9 @@ then use only local documentation, ~npm~ only installed packages, and ~pypi~,
 function. ~eglot-trx-docview-subject-functions~ lets a backend add to the
 subject. A request can compare its payload's key with
 ~eglot-trx-docview-current-key~, the key of the body shown, to skip reading a
-page again. ~eglot-trx-docview-fetch~, ~eglot-trx-docview-parse-html~ (which
-caches by a key such as the URL), ~eglot-trx-docview-render-html~ and
+page again. ~eglot-trx-docview-fetch~, ~eglot-trx-docview-parse-html~ (which is
+asynchronous, and caches by a key such as the URL), ~eglot-trx-docview-then~ (to
+do one after the other), ~eglot-trx-docview-render-html~ and
 ~eglot-trx-docview-anchor-block~ help with web documentation, and
 =eglot-trx-cache.el= provides in-memory or SQLite caches
 (~eglot-trx-cache-create~, ~-get~, ~-put~, ~-remove~, ~-purge~, ~-clear~).

@@ -59,6 +59,7 @@
 (require 'eglot)
 (require 'eglot-trx)
 (require 'eglot-trx-cache)
+(require 'eglot-trx-sandbox)
 
 (declare-function posframe-show "ext:posframe")
 (declare-function posframe-hide "ext:posframe")
@@ -300,6 +301,9 @@ server.")
 (defvar eglot-trx-docview-fill-width 72
   "Column width that renderers fill to.
 Bound around `:render' functions to the width of the view's window.")
+
+(defvar eglot-trx-docview--code-mode nil
+  "Major mode of the source buffer, bound around `:render' functions.")
 
 (defun eglot-trx-docview-add-names (subject &rest names)
   "Return SUBJECT with NAMES before its other :names, without duplicates."
@@ -765,8 +769,15 @@ outdated requests are ignored."
                    (content
                     (cond (reuse (eglot-trx-docview--section-content section))
                           (payload
+                           ;; The current buffer may be any, in the
+                           ;; callback of a process.
                            (let ((eglot-trx-docview-fill-width
-                                  (eglot-trx-docview--fill-width view)))
+                                  (eglot-trx-docview--fill-width view))
+                                 (eglot-trx-docview--code-mode
+                                  (when-let* ((buffer
+                                               (eglot-trx-docview--location-buffer
+                                                view)))
+                                    (buffer-local-value 'major-mode buffer))))
                              (funcall (eglot-trx-docview-source-render source)
                                       payload))))))
               (when (and content (string-empty-p (string-trim content)))
@@ -1486,9 +1497,6 @@ this request, or nil."
 
 ;;;; Rendering
 
-(defvar eglot-trx-docview--code-mode nil
-  "Major mode of the source buffer, bound while rendering HTML.")
-
 (defvar eglot-trx-docview--fontify-buffers nil
   "Hidden buffers for fontifying code: an alist (MODE . BUFFER).
 Each buffer is in its major MODE, set up once.")
@@ -1591,30 +1599,68 @@ Relative links resolve against the URL BASE."
            dom)))
       (string-trim (buffer-string)))))
 
-(defun eglot-trx-docview-parse-html (html &optional key)
-  "Return the DOM of the string HTML.
+(defun eglot-trx-docview--remember-parsed (entry)
+  "Put ENTRY first in `eglot-trx-docview--parsed', replacing that of its key."
+  (setq eglot-trx-docview--parsed
+        (take eglot-trx-docview--parsed-max
+              (cons entry (delq (assoc (car entry) eglot-trx-docview--parsed)
+                                eglot-trx-docview--parsed)))))
+
+(defun eglot-trx-docview-parse-html (html key extract done)
+  "Parse the string HTML in a sandboxed process, then call DONE.
+DONE gets STATUS and DATA, like that of a source's `:request': `ok' and
+the value of the function EXTRACT called with the DOM, which it may
+modify, or `error' and a message, if parsing or EXTRACT fails.
+
 If KEY (such as the page's URL) is non-nil, the DOM is cached: the
 last few pages parsed with a key are kept, and parsed again only when
-their HTML changes.  The value is then a fresh copy of the DOM, which
-the caller may modify."
-  (cl-flet ((parse ()
-              (with-temp-buffer
-                (insert html)
-                (libxml-parse-html-region (point-min) (point-max)))))
-    (if (null key)
-        (parse)
-      (let ((entry (assoc key eglot-trx-docview--parsed)))
-        (if (and entry (equal (cadr entry) html))
-            (setq eglot-trx-docview--parsed
-                  (cons entry (delq entry eglot-trx-docview--parsed)))
-          (setq entry (cons key (cons html (parse))))
-          (setq eglot-trx-docview--parsed
-                (cons entry (delq (assoc key eglot-trx-docview--parsed)
-                                  eglot-trx-docview--parsed)))
-          (when-let* ((tail (nthcdr (1- eglot-trx-docview--parsed-max)
-                                    eglot-trx-docview--parsed)))
-            (setcdr tail nil)))
-        (copy-tree (cddr entry))))))
+their HTML changes; DONE is called at once with a cached DOM.
+
+Return a function that cancels the request, or nil."
+  (let ((alive t)
+        (cached (and key (assoc key eglot-trx-docview--parsed))))
+    (cl-flet ((finish (dom)
+                (pcase-let ((`(,status . ,data)
+                             (condition-case err
+                                 (cons 'ok (funcall extract dom))
+                               (error (cons 'error (error-message-string err))))))
+                  (funcall done status data))))
+      (if (and cached (equal (cadr cached) html))
+          (progn
+            (eglot-trx-docview--remember-parsed cached)
+            (finish (copy-tree (cddr cached)))
+            nil)
+        (let ((withdraw
+               (eglot-trx-sandbox-parse-html
+                html
+                (lambda (status data)
+                  ;; Even if cancelled: point is likely to come back to
+                  ;; this page.
+                  (when (and key (eq status 'ok))
+                    (eglot-trx-docview--remember-parsed
+                     (cons key (cons html data)))
+                    (when alive (setq data (copy-tree data))))
+                  (when alive
+                    (if (eq status 'ok)
+                        (finish data)
+                      (funcall done status data)))))))
+          (lambda ()
+            (setq alive nil)
+            (funcall withdraw)))))))
+
+(defun eglot-trx-docview-then (first then)
+  "Do an asynchronous FIRST, THEN another; return a canceller of both.
+FIRST is called with a callback, and THEN with what the callback gets.
+Both return a function that cancels what they do, or nil."
+  (let* ((alive t)
+         (inner nil)
+         (outer (funcall first (lambda (&rest args)
+                                 (when alive
+                                   (setq inner (apply then args)))))))
+    (lambda ()
+      (setq alive nil)
+      (when outer (funcall outer))
+      (when inner (funcall inner)))))
 
 (defun eglot-trx-docview-render-markdown (markdown)
   "Return the string MARKDOWN rendered as Eglot renders hover text."

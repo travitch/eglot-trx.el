@@ -684,15 +684,18 @@ description of the class."
 
 ;;;; The `javadoc' source
 
-(defun eglot-trx-docview-java--payload (javadoc html url where &optional key)
-  "Return the payload for page HTML, documenting JAVADOC, or nil.
-URL is the base for links; WHERE describes where the page is.  KEY,
-if non-nil, identifies the page, whose parse is then cached (see
-`eglot-trx-docview-parse-html')."
-  (let ((dom (eglot-trx-docview-parse-html html key)))
-    (when-let* ((found (eglot-trx-docview-java-extract dom javadoc)))
-      (list :url url :anchor (car found) :where where
-            :dom (eglot-trx-docview-prune (cdr found))))))
+(defun eglot-trx-docview-java--payload (javadoc html url where key done)
+  "Call DONE with the payload for page HTML, documenting JAVADOC, or nil.
+URL is the base for links; WHERE describes where the page is.  KEY
+identifies the page, whose parse is cached.  DONE and the value are as
+for `eglot-trx-docview-parse-html'."
+  (eglot-trx-docview-parse-html
+   html key
+   (lambda (dom)
+     (when-let* ((found (eglot-trx-docview-java-extract dom javadoc)))
+       (list :url url :anchor (car found) :where where
+             :dom (eglot-trx-docview-prune (cdr found)))))
+   done))
 
 (defun eglot-trx-docview-java--describe-url (url)
   "Return a short description of where the page URL is."
@@ -718,38 +721,34 @@ cached.  Return a function that cancels the request, or nil."
            (if (not web)
                (finish 'ok nil)
              (setq cancel
-                   (eglot-trx-docview-fetch
-                    web
+                   (eglot-trx-docview-then
+                    (lambda (fetched) (eglot-trx-docview-fetch web fetched))
                     (lambda (status body)
                       (if (not (and (eq status 'ok) body))
-                          (finish status body)
-                        (condition-case err
-                            (finish 'ok (eglot-trx-docview-java--payload
-                                         javadoc body web
-                                         (eglot-trx-docview-java--describe-url
-                                          web)
-                                         (eglot-trx-docview--strip-fragment
-                                          web)))
-                          (error (finish 'error
-                                         (error-message-string err))))))))))
+                          (progn (finish status body) nil)
+                        (eglot-trx-docview-java--payload
+                         javadoc body web
+                         (eglot-trx-docview-java--describe-url web)
+                         (eglot-trx-docview--strip-fragment web)
+                         #'finish)))))))
          (found (html where place)
-           (condition-case err
-               (let ((payload (eglot-trx-docview-java--payload
-                               javadoc html
-                               ;; Links of a jar's pages cannot be
-                               ;; followed: point them at the web copy,
-                               ;; if any.
-                               (pcase place
-                                 (`(file ,file) (concat "file://" file))
-                                 (_ web))
-                               where
-                               ;; The page, wherever it is.
-                               (cons place
-                                     (and web (eglot-trx-docview--strip-fragment
-                                               web))))))
-                 (eglot-trx-docview-java--cache-put key (list payload))
-                 (finish 'ok payload))
-             (error (finish 'error (error-message-string err)))))
+           (unless dead
+             (setq cancel
+                   (eglot-trx-docview-java--payload
+                    javadoc html
+                    ;; Links of a jar's pages cannot be followed: point
+                    ;; them at the web copy, if any.
+                    (pcase place
+                      (`(file ,file) (concat "file://" file))
+                      (_ web))
+                    where
+                    ;; The page, wherever it is.
+                    (cons place
+                          (and web (eglot-trx-docview--strip-fragment web)))
+                    (lambda (status payload)
+                      (when (eq status 'ok)
+                        (eglot-trx-docview-java--cache-put key (list payload)))
+                      (finish status payload))))))
          (try (rest)
            (unless dead
              (condition-case err

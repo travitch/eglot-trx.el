@@ -22,6 +22,9 @@
                     (file-name-directory (or load-file-name buffer-file-name)))
   "Directory holding the test fixtures.")
 
+;; The sandbox has tests of its own; these run without its program.
+(setq eglot-trx-sandbox-backend 'none)
+
 ;;;; Test sources
 
 (define-derived-mode eglot-trx-docview-test-mode prog-mode "DocTest"
@@ -549,9 +552,19 @@
         (pcase-dolist (`(,_ . ,buffer) eglot-trx-docview--fontify-buffers)
           (kill-buffer buffer))))))
 
+(defun eglot-trx-docview-test--parse (html)
+  "Return the DOM of the string HTML."
+  (let (result)
+    (eglot-trx-docview-parse-html
+     html nil #'identity
+     (lambda (status dom) (setq result (cons status dom))))
+    (eglot-trx-docview-test--settle (lambda () result))
+    (should (eq (car result) 'ok))
+    (cdr result)))
+
 (ert-deftest eglot-trx-docview-test-anchor-block ()
   "The block documenting an anchor, for the usual page structures."
-  (let ((dom (eglot-trx-docview-parse-html
+  (let ((dom (eglot-trx-docview-test--parse
               (concat "<h2 id=a>A</h2><p>one</p><h3>sub</h3><p>two</p>"
                       "<h2>B</h2><p>three</p>"
                       "<dl><dt id=d>term</dt><dd>def</dd></dl><p>after</p>"))))
@@ -870,6 +883,7 @@ of the vector" text)))
       (eglot-trx-docview-rust--request
        (list :external-docs docs)
        (lambda (status payload) (setq result (cons status payload))))
+      (eglot-trx-docview-test--settle (lambda () result))
       (should (plist-get (cdr result) :dom))
       (should (= fetches 2))            ; The redirection, and the page.
       (let ((eglot-trx-docview-current-key (plist-get (cdr result) :source)))
@@ -887,34 +901,75 @@ of the vector" text)))
 (ert-deftest eglot-trx-docview-test-parse-cache ()
   "Parsed pages are cached by key until their HTML changes; copies are given."
   (let ((eglot-trx-docview--parsed nil)
-        (parses 0)
-        (parse (symbol-function 'libxml-parse-html-region)))
-    (cl-letf (((symbol-function 'libxml-parse-html-region)
-               (lambda (&rest args) (cl-incf parses) (apply parse args))))
-      (let ((a (eglot-trx-docview-parse-html "<p id=x>one</p>" "u")))
-        (should (= parses 1))
-        ;; The caller may modify its copy.
-        (dom-remove-node a (car (dom-by-id a "x")))
-        (let ((b (eglot-trx-docview-parse-html
-                  (copy-sequence "<p id=x>one</p>") "u")))
-          (should (= parses 1))
-          (should (dom-by-id b "x"))))
-      ;; Changed HTML is parsed again.
-      (should (dom-by-id (eglot-trx-docview-parse-html "<p id=y>two</p>" "u")
-                         "y"))
-      (should (= parses 2))
-      (should (= 1 (length eglot-trx-docview--parsed)))
-      ;; Without a key, nothing is cached.
-      (eglot-trx-docview-parse-html "<p>three</p>")
-      (should (= 1 (length eglot-trx-docview--parsed)))
-      ;; The cache is bounded, the least recently used page going first.
-      (dotimes (i (1+ eglot-trx-docview--parsed-max))
-        (eglot-trx-docview-parse-html "<p>page</p>" (format "k%d" i)))
-      (should (= eglot-trx-docview--parsed-max
-                 (length eglot-trx-docview--parsed)))
-      (should-not (assoc "u" eglot-trx-docview--parsed))
-      (should (assoc (format "k%d" eglot-trx-docview--parsed-max)
-                     eglot-trx-docview--parsed)))))
+        (pending nil))
+    (cl-letf (((symbol-function 'eglot-trx-sandbox-parse-html)
+               (lambda (html done)
+                 (push (lambda () (funcall done 'ok `(p ((id . ,html)))))
+                       pending)
+                 #'ignore)))
+      (cl-flet* ((request (html key &optional extract)
+                   ;; Return a cell to be filled with the result.
+                   (let ((cell (list nil)))
+                     (push (eglot-trx-docview-parse-html
+                            html key (or extract #'identity)
+                            (lambda (&rest args) (setcar cell args)))
+                           (cdr cell))
+                     cell))
+                 (answer () (mapc #'funcall pending) (setq pending nil)))
+        (let ((a (request "one" "u")))
+          (should-not (car a))
+          (answer)
+          (should (equal (car a) '(ok (p ((id . "one"))))))
+          ;; The caller may modify its copy.
+          (setcdr (cadr (car a)) nil))
+        (let ((b (request (copy-sequence "one") "u")))
+          (should-not pending)
+          (should (equal (car b) '(ok (p ((id . "one")))))))
+        ;; Changed HTML is parsed again.
+        (let ((c (request "two" "u")))
+          (should pending)
+          (answer)
+          (should (equal (car c) '(ok (p ((id . "two")))))))
+        (should (= 1 (length eglot-trx-docview--parsed)))
+        ;; Without a key, nothing is cached.
+        (request "three" nil)
+        (answer)
+        (should (= 1 (length eglot-trx-docview--parsed)))
+        ;; A cancelled request is not answered, but its page is kept.
+        (let ((d (request "four" "v")))
+          (funcall (cadr d))
+          (answer)
+          (should-not (car d))
+          (should (assoc "v" eglot-trx-docview--parsed)))
+        ;; Failing to extract is an error.
+        (should (equal (car (request "four" "v" (lambda (_) (error "Oops"))))
+                       '(error "Oops")))
+        ;; The cache is bounded, the least recently used page going first.
+        (dotimes (i (1+ eglot-trx-docview--parsed-max))
+          (request "page" (format "k%d" i))
+          (answer))
+        (should (= eglot-trx-docview--parsed-max
+                   (length eglot-trx-docview--parsed)))
+        (should-not (assoc "u" eglot-trx-docview--parsed))
+        (should (assoc (format "k%d" eglot-trx-docview--parsed-max)
+                       eglot-trx-docview--parsed))))))
+
+(ert-deftest eglot-trx-docview-test-then ()
+  "Two asynchronous steps are cancelled together."
+  (let (callback log)
+    (cl-flet ((start ()
+                (setq log nil)
+                (eglot-trx-docview-then
+                 (lambda (k) (setq callback k) (lambda () (push 'first log)))
+                 (lambda (x) (push x log) (lambda () (push 'second log))))))
+      (let ((cancel (start)))
+        (funcall cancel)
+        (funcall callback 1)
+        (should (equal log '(first))))
+      (let ((cancel (start)))
+        (funcall callback 1)
+        (funcall cancel)
+        (should (equal log '(second first 1)))))))
 
 ;;;; Java
 
@@ -1042,7 +1097,7 @@ of the vector" text)))
 
 (defun eglot-trx-docview-test--javadoc-page (layout)
   "Return the DOM of the Thing page in the javadoc fixture LAYOUT."
-  (eglot-trx-docview-parse-html
+  (eglot-trx-docview-test--parse
    (with-temp-buffer
      (insert-file-contents
       (expand-file-name (format "javadoc/%s/demo/Thing.html" layout)
@@ -2047,7 +2102,22 @@ The definition is in FILE of DIR at LINE and COL."
             (should (string-search "A function." text))
             (dolist (absent '("Try it" "js\n" "Squares" "Elsewhere"))
               (should-not (string-search absent text)))
+            ;; The page shown is not parsed again.
+            (let ((eglot-trx-docview-current-key
+                   (plist-get (cdr result) :mdn_url)))
+              (setq result nil)
+              (eglot-trx-docview-javascript--mdn-request
+               (list :js-builtin builtin)
+               (lambda (status payload) (setq result (cons status payload))))
+              (eglot-trx-docview-test--settle (lambda () result))
+              (should (plist-get (cdr result) :title))
+              (should-not (plist-get (cdr result) :dom)))
             (let ((eglot-trx-docview-mdn-examples t))
+              (setq result nil)
+              (eglot-trx-docview-javascript--mdn-request
+               (list :js-builtin builtin)
+               (lambda (status payload) (setq result (cons status payload))))
+              (eglot-trx-docview-test--settle (lambda () result))
               (should (string-search
                        "Squares" (eglot-trx-docview-javascript--mdn-render
                                   (cdr result))))))
@@ -2422,6 +2492,7 @@ func NewPerson() *Person"))
        `(:go-package "example.org/demo" :go-version "v1.2.3"
                      :go-pkgsite "example.org/demo@v1.2.3" :go-symbol ,symbol)
        (lambda (status payload) (setq result (cons status payload)))))
+    (eglot-trx-docview-test--settle (lambda () result))
     (should (equal url "https://pkg.go.dev/example.org/demo@v1.2.3"))
     (should (eq (car result) 'ok))
     (and (cdr result)

@@ -1062,16 +1062,29 @@ If its URL is not a page, look for it with MDN's search."
       (when cancel (funcall cancel)))))
 
 (defun eglot-trx-docview-javascript--mdn-request (subject done)
-  "Fetch the MDN page of SUBJECT's built-in, then call DONE."
+  "Fetch the MDN page of SUBJECT's built-in, then call DONE.
+Its payload is the page's plist, with the DOM to show as :dom."
   (if-let* ((builtin (plist-get subject :js-builtin)))
-      (let ((inner nil))
+      (let ((inner nil)
+            (shown eglot-trx-docview-current-key))
         (let ((outer (eglot-trx-docview-javascript--later
                       (lambda ()
                         (if (eglot-trx-docview-javascript--devdocs-covers-p
                              (plist-get builtin :qualified))
                             (funcall done 'ok nil)
-                          (setq inner (eglot-trx-docview-javascript--mdn-fetch
-                                       builtin done)))))))
+                          (setq inner
+                                (eglot-trx-docview-then
+                                 (lambda (fetched)
+                                   (eglot-trx-docview-javascript--mdn-fetch
+                                    builtin fetched))
+                                 (lambda (status doc)
+                                   (if (or (not (and (eq status 'ok) doc))
+                                           (and shown
+                                                (equal shown (plist-get
+                                                              doc :mdn_url))))
+                                       (progn (funcall done status doc) nil)
+                                     (eglot-trx-docview-javascript--mdn-parse
+                                      doc done))))))))))
           (lambda ()
             (funcall outer)
             (when inner (funcall inner)))))
@@ -1119,19 +1132,30 @@ Return DOM."
     (dom-remove-node dom node))
   (eglot-trx-docview-prune dom))
 
+(defun eglot-trx-docview-javascript--mdn-page-url (doc)
+  "Return the URL of the MDN page DOC."
+  (concat "https://developer.mozilla.org" (plist-get doc :mdn_url)))
+
+(defun eglot-trx-docview-javascript--mdn-parse (doc done)
+  "Parse the HTML of the MDN page DOC, then call DONE with DOC and its :dom.
+The value is as for `eglot-trx-docview-parse-html'."
+  (eglot-trx-docview-parse-html
+   (eglot-trx-docview-javascript-mdn-html doc)
+   (eglot-trx-docview-javascript--mdn-page-url doc)
+   (lambda (dom)
+     (append (list :dom (eglot-trx-docview-javascript--prune
+                         dom '("example-header")))
+             doc))
+   done))
+
 (defun eglot-trx-docview-javascript--mdn-render (doc)
-  "Render the MDN page DOC."
-  (let ((url (concat "https://developer.mozilla.org" (plist-get doc :mdn_url))))
+  "Render the MDN page DOC, parsed."
+  (let ((url (eglot-trx-docview-javascript--mdn-page-url doc)))
     (concat
      (propertize (or (plist-get doc :title) "") 'face 'eglot-trx-docview-title)
      "  " (eglot-trx-docview-javascript--link "MDN" url)
      "\n\n"
-     (eglot-trx-docview-render-html
-      (eglot-trx-docview-javascript--prune
-       (eglot-trx-docview-parse-html (eglot-trx-docview-javascript-mdn-html doc)
-                                     url)
-       '("example-header"))
-      url))))
+     (eglot-trx-docview-render-html (plist-get doc :dom) url))))
 
 (eglot-trx-docview-define-source
  'mdn
@@ -1223,12 +1247,39 @@ The documents are large, so parsing one is worth remembering.")
                 (seq-take eglot-trx-docview-javascript--node-json 4)))
         json)))
 
+(defun eglot-trx-docview-javascript--nodejs-key (payload)
+  "Return the key of the nodejs.org PAYLOAD: which entry it shows."
+  (list (plist-get payload :url)
+        (plist-get (plist-get payload :entry) :textRaw)))
+
+(defun eglot-trx-docview-javascript--nodejs-page (url body module path shown done)
+  "Call DONE with the payload for PATH in MODULE, from the JSON BODY of URL.
+The entry's HTML is not parsed if SHOWN is its key.  Return a function
+that cancels that, or nil."
+  (condition-case err
+      (let* ((entry (eglot-trx-docview-javascript-node-entry
+                     (eglot-trx-docview-javascript--node-parse url body)
+                     module path))
+             (payload (and entry
+                           (list :entry entry
+                                 :url (string-remove-suffix ".json" url)))))
+        (if (or (null payload)
+                (equal shown (eglot-trx-docview-javascript--nodejs-key payload)))
+            (progn (funcall done 'ok payload) nil)
+          (eglot-trx-docview-parse-html
+           (eglot-trx-docview-javascript-node-html entry) nil
+           (lambda (dom)
+             (append payload (list :dom (eglot-trx-docview-prune dom))))
+           done)))
+    (error (funcall done 'error (error-message-string err)) nil)))
+
 (defun eglot-trx-docview-javascript--nodejs-request (subject done)
   "Fetch the nodejs.org documentation of SUBJECT's Node.js API, then call DONE."
   (if-let* ((module (plist-get subject :node-module)))
       (let* ((path (plist-get subject :node-path))
              (name (concat (eglot-trx-docview-javascript-node-name module)
                            (and path (concat "." path))))
+             (shown eglot-trx-docview-current-key)
              (inner nil)
              (outer
               (eglot-trx-docview-javascript--later
@@ -1236,25 +1287,18 @@ The documents are large, so parsing one is worth remembering.")
                  (if (eglot-trx-docview-javascript--devdocs-covers-p name)
                      (funcall done 'ok nil)
                    (setq inner
-                         (eglot-trx-docview-javascript--fetch-first
-                          (eglot-trx-docview-javascript-node-urls
-                           module (plist-get subject :node-version))
+                         (eglot-trx-docview-then
+                          (lambda (fetched)
+                            (eglot-trx-docview-javascript--fetch-first
+                             (eglot-trx-docview-javascript-node-urls
+                              module (plist-get subject :node-version))
+                             fetched))
                           (lambda (status data)
                             (if (not (and (eq status 'ok) data))
-                                (funcall done status data)
-                              (condition-case err
-                                  (let* ((url (car data))
-                                         (json (eglot-trx-docview-javascript--node-parse
-                                                url (cdr data)))
-                                         (entry (eglot-trx-docview-javascript-node-entry
-                                                 json module path)))
-                                    (funcall done 'ok
-                                             (and entry
-                                                  (list :entry entry
-                                                        :url (string-remove-suffix
-                                                              ".json" url)))))
-                                (error (funcall done 'error
-                                                (error-message-string err)))))))))))))
+                                (progn (funcall done status data) nil)
+                              (eglot-trx-docview-javascript--nodejs-page
+                               (car data) (cdr data) module path shown
+                               done))))))))))
         (lambda ()
           (funcall outer)
           (when inner (funcall inner))))
@@ -1310,11 +1354,7 @@ The documents are large, so parsing one is worth remembering.")
      (propertize heading 'face 'eglot-trx-docview-title)
      "  " (eglot-trx-docview-javascript--link "nodejs.org" url)
      "\n\n"
-     (eglot-trx-docview-render-html
-      (eglot-trx-docview-prune
-       (eglot-trx-docview-parse-html
-        (eglot-trx-docview-javascript-node-html entry)))
-      page))))
+     (eglot-trx-docview-render-html (plist-get payload :dom) page))))
 
 (eglot-trx-docview-define-source
  'nodejs
@@ -1322,9 +1362,7 @@ The documents are large, so parsing one is worth remembering.")
  :order 26
  :delay 0.3
  :request #'eglot-trx-docview-javascript--nodejs-request
- :key (lambda (payload)
-        (list (plist-get payload :url)
-              (plist-get (plist-get payload :entry) :textRaw)))
+ :key #'eglot-trx-docview-javascript--nodejs-key
  :render #'eglot-trx-docview-javascript--nodejs-render)
 
 (provide 'eglot-trx-docview-javascript)

@@ -273,8 +273,9 @@ entries that matched."
                                  :key (lambda (m) (length (car m)))))))
             (list (car found) (cdr best) (length matches)))))
 
-(defun eglot-trx-docview-devdocs--page (meta path)
-  "Return the DOM of the page of document META at PATH (no fragment)."
+(defun eglot-trx-docview-devdocs--page (meta path extract done)
+  "Parse the page of document META at PATH (no fragment).
+EXTRACT, DONE and the value are as for `eglot-trx-docview-parse-html'."
   (let ((file (expand-file-name
                (format "%s/%s.html" (alist-get 'slug meta)
                        (url-hexify-string path))
@@ -283,7 +284,7 @@ entries that matched."
      (with-temp-buffer
        (insert-file-contents file)
        (buffer-string))
-     file)))
+     file extract done)))
 
 (defun eglot-trx-docview-devdocs--extract (dom fragment)
   "Return the part of page DOM to show for FRAGMENT, or nil for all."
@@ -307,37 +308,43 @@ If the entry found is the one shown, its page is not read again."
       ;; Reading an index takes a moment the first time: not now.
       (let ((buffer (current-buffer))
             (shown eglot-trx-docview-current-key)
-            (timer nil))
+            (timer nil)
+            (cancel nil))
         (setq timer
               (run-with-timer
                0 nil
                (lambda ()
                  (condition-case err
-                     (funcall
-                      done 'ok
-                      (when-let* (((buffer-live-p buffer))
-                                  (found (with-current-buffer buffer
-                                           (eglot-trx-docview-devdocs-lookup
-                                            (plist-get subject :names) docs))))
-                        (pcase-let* ((`(,meta ,entry ,count) found)
-                                     (path (alist-get 'path entry))
-                                     (page (substring
-                                            path 0 (string-search "#" path)))
-                                     (fragment
-                                      (eglot-trx-docview-url-fragment path))
-                                     (payload (list :meta meta :entry entry
-                                                    :count count)))
-                          (if (and shown
-                                   (equal shown (eglot-trx-docview-devdocs--key
-                                                 payload)))
-                              payload
-                            (nconc payload
-                                   (list :dom (eglot-trx-docview-devdocs--extract
-                                               (eglot-trx-docview-devdocs--page
-                                                meta page)
-                                               fragment)))))))
+                     (if-let* (((buffer-live-p buffer))
+                               (found (with-current-buffer buffer
+                                        (eglot-trx-docview-devdocs-lookup
+                                         (plist-get subject :names) docs))))
+                         (pcase-let* ((`(,meta ,entry ,count) found)
+                                      (path (alist-get 'path entry))
+                                      (page (substring
+                                             path 0 (string-search "#" path)))
+                                      (fragment
+                                       (eglot-trx-docview-url-fragment path))
+                                      (payload (list :meta meta :entry entry
+                                                     :count count)))
+                           (if (and shown
+                                    (equal shown (eglot-trx-docview-devdocs--key
+                                                  payload)))
+                               (funcall done 'ok payload)
+                             (setq cancel
+                                   (eglot-trx-docview-devdocs--page
+                                    meta page
+                                    (lambda (dom)
+                                      (append payload
+                                              (list :dom
+                                                    (eglot-trx-docview-devdocs--extract
+                                                     dom fragment))))
+                                    done))))
+                       (funcall done 'ok nil))
                    (error (funcall done 'error (error-message-string err)))))))
-        (lambda () (cancel-timer timer))))))
+        (lambda ()
+          (cancel-timer timer)
+          (when cancel (funcall cancel)))))))
 
 (defun eglot-trx-docview-devdocs--render (payload)
   "Render the DevDocs PAYLOAD of `eglot-trx-docview-devdocs--request'."

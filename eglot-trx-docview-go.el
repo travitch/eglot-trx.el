@@ -508,24 +508,26 @@ before its constructors and methods, which have their own."
       (let ((symbol (plist-get subject :go-symbol))
             (version (plist-get subject :go-version))
             (package (plist-get subject :go-package)))
-        (eglot-trx-docview-fetch
-         url
+        (eglot-trx-docview-then
+         (lambda (fetched) (eglot-trx-docview-fetch url fetched))
          (lambda (status body)
            (cond
             ;; Modules that are not public: nothing to show.
             ((and (eq status 'error) (equal body "HTTP 404"))
-             (funcall done 'ok nil))
+             (funcall done 'ok nil)
+             nil)
             ((not (and (eq status 'ok) body))
-             (funcall done status body))
+             (funcall done status body)
+             nil)
             (t
-             (condition-case err
-                 (funcall done 'ok
-                          (when-let* ((part (eglot-trx-docview-go-pkgsite-extract
-                                             (eglot-trx-docview-parse-html body url)
-                                             symbol)))
-                            (list :url url :package package :version version
-                                  :symbol symbol :dom part)))
-               (error (funcall done 'error (error-message-string err)))))))))
+             (eglot-trx-docview-parse-html
+              body url
+              (lambda (dom)
+                (when-let* ((part (eglot-trx-docview-go-pkgsite-extract
+                                   dom symbol)))
+                  (list :url url :package package :version version
+                        :symbol symbol :dom part)))
+              done))))))
     (funcall done 'ok nil)
     nil))
 

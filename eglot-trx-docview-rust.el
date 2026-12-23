@@ -189,26 +189,23 @@ If that page is the one shown, unchanged, it is not read again."
         (if (and eglot-trx-docview-current-key
                  (equal key eglot-trx-docview-current-key))
             (progn (funcall done 'ok (list :source key)) nil)
-          (eglot-trx-docview-rust--fetch
-           url
+          (eglot-trx-docview-then
+           (lambda (fetched) (eglot-trx-docview-rust--fetch url fetched))
            (lambda (status data)
              (if (not (and (eq status 'ok) data))
-                 (funcall done status data)
-               (condition-case err
-                   (let* ((url (car data))
-                          (dom (eglot-trx-docview-parse-html
-                                (cdr data)
-                                (eglot-trx-docview--strip-fragment url)))
-                          (fragment (eglot-trx-docview-url-fragment url)))
-                     (funcall done 'ok
-                              (when-let* ((part (or (and fragment
-                                                         (eglot-trx-docview-anchor-block
-                                                          dom fragment))
-                                                    (eglot-trx-docview-rustdoc-top
-                                                     dom))))
-                                (list :url url :source key
-                                      :dom (eglot-trx-docview-prune part)))))
-                 (error (funcall done 'error (error-message-string err)))))))))
+                 (progn (funcall done status data) nil)
+               (let* ((url (car data))
+                      (fragment (eglot-trx-docview-url-fragment url)))
+                 (eglot-trx-docview-parse-html
+                  (cdr data) (eglot-trx-docview--strip-fragment url)
+                  (lambda (dom)
+                    (when-let* ((part (or (and fragment
+                                               (eglot-trx-docview-anchor-block
+                                                dom fragment))
+                                          (eglot-trx-docview-rustdoc-top dom))))
+                      (list :url url :source key
+                            :dom (eglot-trx-docview-prune part))))
+                  done)))))))
     (funcall done 'ok nil)
     nil))
 

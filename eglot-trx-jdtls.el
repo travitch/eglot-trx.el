@@ -815,14 +815,23 @@ selections."
 ;; Refactoring.
 
 (defun eglot-trx-jdtls--offset-to-point (offset)
-  "Return the position OFFSET UTF-16 code units into the buffer."
+  "Return the position OFFSET UTF-16 code units into the buffer.
+The buffer is widened first.  An OFFSET inside a character outside the
+BMP gives the position after it; one past the end gives `point-max'."
   (save-excursion
     (save-restriction
       (widen)
       (goto-char (point-min))
       (while (and (> offset 0) (not (eobp)))
-        (setq offset (- offset (if (> (char-after) #xFFFF) 2 1)))
-        (forward-char))
+        ;; Characters in the BMP are one code unit: skip them in one go.
+        (setq offset (- offset (skip-chars-forward
+                                "\u0000-\uFFFF"
+                                (min (point-max) (+ (point) offset)))))
+        (when (and (> offset 0) (not (eobp)))
+          ;; Stopped before the limit, so at a character outside the
+          ;; BMP: two code units.
+          (setq offset (- offset 2))
+          (forward-char)))
       (point))))
 
 (defun eglot-trx-jdtls--rename (_server args)
@@ -1148,7 +1157,8 @@ last progress message), :error and :project (\"OK\" or \"WARNING\").")
 (cl-defmethod eglot-handle-notification
   (server (_method (eql language/status)) &key type message &allow-other-keys)
   "Record the status of SERVER: its TYPE and MESSAGE."
-  (let ((status (gethash server eglot-trx-jdtls--status)))
+  (let* ((old (gethash server eglot-trx-jdtls--status))
+         (status (copy-sequence old)))
     (pcase type
       ((or "Started" "ServiceReady")
        (setq status (plist-put status :ready t)))
@@ -1157,8 +1167,13 @@ last progress message), :error and :project (\"OK\" or \"WARNING\").")
        (setq status (plist-put status :error message))
        (message "jdtls: %s" message))
       ("ProjectStatus" (setq status (plist-put status :project message))))
-    (puthash server status eglot-trx-jdtls--status))
-  (force-mode-line-update t))
+    (puthash server status eglot-trx-jdtls--status)
+    ;; jdtls sends many of these while it starts; only redraw when
+    ;; what the mode line shows changes.
+    (unless (equal-including-properties
+             (eglot-trx-jdtls--status-string old)
+             (eglot-trx-jdtls--status-string status))
+      (eglot-trx-update-server-mode-lines server))))
 
 (cl-defmethod eglot-handle-notification
   (_server (_method (eql language/eventNotification)) &rest _)

@@ -1576,15 +1576,56 @@ Type checking: enabled\nErrors in this file: reported\n"))
                     '(:health "ok" :quiescent :json-false))
                    ""))))
 
+(defmacro eglot-trx-test--counting-mode-line-updates (var &rest body)
+  "Run BODY with VAR counting `force-mode-line-update' calls.
+The fake server `srv' manages one buffer; updates with an argument,
+which redraw every window, are counted under :all."
+  (declare (indent 1))
+  (let ((buffer (make-symbol "buffer")))
+    `(let ((,var (list :buffer 0 :all 0))
+           (,buffer (generate-new-buffer " *managed*")))
+       (unwind-protect
+           (cl-letf (((symbol-function 'eglot--managed-buffers)
+                      (lambda (_server) (list ,buffer)))
+                     ((symbol-function 'force-mode-line-update)
+                      (lambda (&optional all)
+                        (cl-incf (plist-get ,var (if all :all :buffer))))))
+             ,@body)
+         (kill-buffer ,buffer)))))
+
 (ert-deftest eglot-trx-test-ra-status-notification ()
   (let ((eglot-trx-rust-analyzer--status (make-hash-table :test #'eq))
+        (eglot-trx-rust-analyzer-show-busy t)
         (inhibit-message t))
-    (eglot-handle-notification 'srv 'experimental/serverStatus
-                               :health "warning" :quiescent t
-                               :message "proc macros failed")
-    (should (equal (plist-get (gethash 'srv eglot-trx-rust-analyzer--status)
-                              :message)
-                   "proc macros failed"))))
+    (eglot-trx-test--counting-mode-line-updates updates
+      (eglot-handle-notification 'srv 'experimental/serverStatus
+                                 :health "warning" :quiescent t
+                                 :message "proc macros failed")
+      (should (equal (plist-get (gethash 'srv eglot-trx-rust-analyzer--status)
+                                :message)
+                     "proc macros failed"))
+      (should (equal updates '(:buffer 1 :all 0)))
+      ;; The same status again does not redraw.
+      (eglot-handle-notification 'srv 'experimental/serverStatus
+                                 :health "warning" :quiescent t
+                                 :message "proc macros failed")
+      (should (equal updates '(:buffer 1 :all 0)))
+      ;; Neither does a change that is not shown: busy under a warning.
+      (eglot-handle-notification 'srv 'experimental/serverStatus
+                                 :health "warning" :quiescent :json-false
+                                 :message "proc macros failed")
+      (should (equal updates '(:buffer 1 :all 0)))
+      ;; A changed message changes the help-echo.
+      (eglot-handle-notification 'srv 'experimental/serverStatus
+                                 :health "warning" :quiescent t
+                                 :message "still failing")
+      (should (equal updates '(:buffer 2 :all 0)))
+      (eglot-handle-notification 'srv 'experimental/serverStatus
+                                 :health "ok" :quiescent t)
+      (should (equal updates '(:buffer 3 :all 0)))
+      (eglot-handle-notification 'srv 'experimental/serverStatus
+                                 :health "ok" :quiescent t)
+      (should (equal updates '(:buffer 3 :all 0))))))
 
 (ert-deftest eglot-trx-test-ra-status-mode-line ()
   (with-temp-buffer
@@ -1856,50 +1897,108 @@ Type checking: enabled\nErrors in this file: reported\n"))
                       'srv '("u" [(:candidates [(:fullyQualifiedName "a.B")])]))
                      [])))))
 
+(defun eglot-trx-test--offset-to-point-reference (offset)
+  "The original `eglot-trx-jdtls--offset-to-point', one char at a time."
+  (save-excursion
+    (save-restriction
+      (widen)
+      (goto-char (point-min))
+      (while (and (> offset 0) (not (eobp)))
+        (setq offset (- offset (if (> (char-after) #xFFFF) 2 1)))
+        (forward-char))
+      (point))))
+
 (ert-deftest eglot-trx-test-jdtls-offset-to-point ()
   (with-temp-buffer
     ;; The emoji is two UTF-16 code units.
     (insert "a😀bc")
     (should (= (eglot-trx-jdtls--offset-to-point 0) 1))
+    ;; Inside the emoji: after it.
+    (should (= (eglot-trx-jdtls--offset-to-point 2) 3))
     (should (= (eglot-trx-jdtls--offset-to-point 3) 3))
     (should (= (eglot-trx-jdtls--offset-to-point 4) 4))
-    (should (= (eglot-trx-jdtls--offset-to-point 99) (point-max)))))
+    (should (= (eglot-trx-jdtls--offset-to-point 99) (point-max))))
+  ;; Agrees with the reference for every offset, from before the start
+  ;; to past the end, and ignores narrowing.
+  (dolist (text '("" "abc" "class A { int x; }\n" "é中x" "😀" "😀😀"
+                  "a😀b中é😀\n😀c" "x𝔸y\U0010FFFFz"))
+    (with-temp-buffer
+      (insert text)
+      (dolist (narrow (list nil (cons (min (point-max) 2) (point-max))))
+        (save-restriction
+          (when narrow (narrow-to-region (car narrow) (cdr narrow)))
+          (dotimes (i (+ 4 (* 2 (length text))))
+            (let ((offset (- i 1)))
+              (should (equal (cons offset
+                                   (eglot-trx-jdtls--offset-to-point offset))
+                             (cons offset
+                                   (eglot-trx-test--offset-to-point-reference
+                                    offset)))))))))))
 
-(ert-deftest eglot-trx-test-jdtls-status ()
+(ert-deftest eglot-trx-test-jdtls-status-mode-line-updates ()
   (let ((eglot-trx-jdtls--status (make-hash-table :test #'eq))
         (inhibit-message t))
-    (should (equal (eglot-trx-jdtls--status-string nil) ""))
-    (eglot-handle-notification 'srv 'language/status
-                               :type "Starting"
-                               :message "45% Starting Java Language Server")
-    (should (equal (substring-no-properties
-                    (eglot-trx-jdtls--status-string
-                     (gethash 'srv eglot-trx-jdtls--status)))
-                   "jdtls:45%"))
-    (should-not (eglot-trx-jdtls-ready-p 'srv))
-    (eglot-handle-notification 'srv 'language/status
-                               :type "ProjectStatus" :message "OK")
-    (eglot-handle-notification 'srv 'language/status
-                               :type "ServiceReady" :message "ServiceReady")
-    ;; Progress messages after starting are not shown.
-    (eglot-handle-notification 'srv 'language/status
-                               :type "Starting" :message "100% Refreshing")
-    (should (eglot-trx-jdtls-ready-p 'srv))
-    (should (equal (eglot-trx-jdtls--status-string
-                    (gethash 'srv eglot-trx-jdtls--status))
-                   ""))
-    (eglot-handle-notification 'srv 'language/status
-                               :type "ProjectStatus" :message "WARNING")
-    (should (equal (substring-no-properties
-                    (eglot-trx-jdtls--status-string
-                     (gethash 'srv eglot-trx-jdtls--status)))
-                   "jdtls:warning"))
-    (eglot-handle-notification 'srv 'language/status
-                               :type "Error" :message "It broke")
-    (let ((s (eglot-trx-jdtls--status-string
-              (gethash 'srv eglot-trx-jdtls--status))))
-      (should (equal (substring-no-properties s) "jdtls:error"))
-      (should (equal (get-text-property 0 'help-echo s) "It broke")))))
+    (eglot-trx-test--counting-mode-line-updates updates
+      (eglot-handle-notification 'srv 'language/status
+                                 :type "Starting" :message "10% Starting")
+      (should (equal updates '(:buffer 1 :all 0)))
+      ;; Repeated.
+      (eglot-handle-notification 'srv 'language/status
+                                 :type "Starting" :message "10% Starting")
+      (should (equal updates '(:buffer 1 :all 0)))
+      (eglot-handle-notification 'srv 'language/status
+                                 :type "Starting" :message "45% Starting")
+      (should (equal updates '(:buffer 2 :all 0)))
+      (eglot-handle-notification 'srv 'language/status
+                                 :type "ServiceReady" :message "ServiceReady")
+      (should (equal updates '(:buffer 3 :all 0)))
+      ;; Progress after starting is not shown.
+      (dotimes (_ 5)
+        (eglot-handle-notification 'srv 'language/status
+                                   :type "Starting" :message "100% Refreshing"))
+      (eglot-handle-notification 'srv 'language/status
+                                 :type "ProjectStatus" :message "OK")
+      (should (equal updates '(:buffer 3 :all 0)))
+      (eglot-handle-notification 'srv 'language/status
+                                 :type "ProjectStatus" :message "WARNING")
+      (should (equal updates '(:buffer 4 :all 0))))))
+
+(ert-deftest eglot-trx-test-jdtls-status ()
+  (eglot-trx-test--counting-mode-line-updates _updates
+    (let ((eglot-trx-jdtls--status (make-hash-table :test #'eq))
+          (inhibit-message t))
+      (should (equal (eglot-trx-jdtls--status-string nil) ""))
+      (eglot-handle-notification 'srv 'language/status
+                                 :type "Starting"
+                                 :message "45% Starting Java Language Server")
+      (should (equal (substring-no-properties
+                      (eglot-trx-jdtls--status-string
+                       (gethash 'srv eglot-trx-jdtls--status)))
+                     "jdtls:45%"))
+      (should-not (eglot-trx-jdtls-ready-p 'srv))
+      (eglot-handle-notification 'srv 'language/status
+                                 :type "ProjectStatus" :message "OK")
+      (eglot-handle-notification 'srv 'language/status
+                                 :type "ServiceReady" :message "ServiceReady")
+      ;; Progress messages after starting are not shown.
+      (eglot-handle-notification 'srv 'language/status
+                                 :type "Starting" :message "100% Refreshing")
+      (should (eglot-trx-jdtls-ready-p 'srv))
+      (should (equal (eglot-trx-jdtls--status-string
+                      (gethash 'srv eglot-trx-jdtls--status))
+                     ""))
+      (eglot-handle-notification 'srv 'language/status
+                                 :type "ProjectStatus" :message "WARNING")
+      (should (equal (substring-no-properties
+                      (eglot-trx-jdtls--status-string
+                       (gethash 'srv eglot-trx-jdtls--status)))
+                     "jdtls:warning"))
+      (eglot-handle-notification 'srv 'language/status
+                                 :type "Error" :message "It broke")
+      (let ((s (eglot-trx-jdtls--status-string
+                (gethash 'srv eglot-trx-jdtls--status))))
+        (should (equal (substring-no-properties s) "jdtls:error"))
+        (should (equal (get-text-property 0 'help-echo s) "It broke"))))))
 
 (ert-deftest eglot-trx-test-jdtls-format-settings ()
   (let ((source (generate-new-buffer " *java*")))

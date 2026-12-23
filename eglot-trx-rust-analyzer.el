@@ -677,8 +677,11 @@ Added to `eglot-mode-line-format' in buffers where the
     (puthash server status eglot-trx-rust-analyzer--status)
     (when (and (not (equal health "ok"))
                (not (equal health (plist-get old :health))))
-      (message "rust-analyzer: %s" (or message health))))
-  (force-mode-line-update t))
+      (message "rust-analyzer: %s" (or message health)))
+    (unless (equal-including-properties
+             (eglot-trx-rust-analyzer--status-string old)
+             (eglot-trx-rust-analyzer--status-string status))
+      (eglot-trx-update-server-mode-lines server))))
 
 (defun eglot-trx-rust-analyzer-health ()
   "Describe rust-analyzer's health, as last reported."

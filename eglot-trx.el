@@ -357,6 +357,16 @@ that are only a language server with some option, such as \"tsc
                              return rest)))
     (cl-every (lambda (arg) (member arg (cdr tail))) args)))
 
+(defun eglot-trx-update-server-mode-lines (server)
+  "Update the mode line of each buffer that SERVER manages.
+For status shown in `eglot-mode-line-format', which only appears in
+SERVER's buffers.  Cheaper than `force-mode-line-update' with an
+argument, which redraws the mode line of every window."
+  (dolist (buffer (eglot--managed-buffers server))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (force-mode-line-update)))))
+
 ;;;; Initialization options and client capabilities
 
 (defun eglot-trx--merge-init-options (base extra)

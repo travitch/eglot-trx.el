@@ -54,18 +54,18 @@
     (cl-letf (((symbol-function 'compilation-start)
                (lambda (command &rest _) (push (cons command default-directory)
                                                ran)))
-              ((symbol-function 'eglot--request)
-               (lambda (_server method params &rest _)
-                 (push (cons method params) sent))))
+              ((symbol-function 'jsonrpc-async-request)
+               (lambda (server method params &rest _)
+                 (push (list server method params) sent))))
       (eglot-trx-gopls--run-tests-command 'server args)
       (should (equal ran (list (cons (eglot-trx-gopls-test-command '("TestA"))
                                      "/w/m/"))))
       (should-not sent)
       (let ((eglot-trx-gopls-run-tests-with-compile nil))
         (eglot-trx-gopls--run-tests-command 'server args))
-      (should (equal sent `((:workspace/executeCommand
-                             :command "gopls.run_tests"
-                             :arguments ,(vconcat args)))))
+      (should (equal sent `((server :workspace/executeCommand
+                             (:command "gopls.run_tests"
+                              :arguments ,(vconcat args))))))
       (should (= 1 (length ran))))))
 
 ;;;; Configuration

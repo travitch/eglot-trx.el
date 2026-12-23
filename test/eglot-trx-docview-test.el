@@ -953,6 +953,7 @@ of the vector" text)))
          (modern (expand-file-name "javadoc/modern" eglot-trx-docview-test--fixtures))
          (eglot-trx-docview-network nil)
          (eglot-trx-docview--cache (eglot-trx-cache-memory-create))
+         (eglot-trx-docview-java--cache nil)
          (eglot-trx-docview-java-javadoc-directory (expand-file-name "jars" dir))
          (frob '(:kind method :member "frob" :params ("String")
                  :package "demo" :class "Thing")))
@@ -1013,6 +1014,89 @@ of the vector" text)))
               (should (string-prefix-p "javadoc.io" (cdr result)))
               (should (string-search "Frobs a string." (cdr result)))))
           (should (equal (eglot-trx-docview-test--javadoc nil) '(ok))))
+      (delete-directory dir t))))
+
+(defun eglot-trx-docview-test--jar-entry (jar entry)
+  "Return what `eglot-trx-docview-java--jar-entry' gives for ENTRY of JAR."
+  (let ((result 'pending))
+    (should (functionp (eglot-trx-docview-java--jar-entry
+                        jar entry (lambda (html) (setq result html)))))
+    (should (eglot-trx-docview-test--settle
+             (lambda () (not (eq result 'pending)))))
+    result))
+
+(ert-deftest eglot-trx-docview-test-javadoc-jar-entry ()
+  "Pages are extracted from jars asynchronously, also below a module."
+  (skip-unless (and (executable-find "zip")
+                    (executable-find eglot-trx-docview-java-unzip-program)))
+  (let* ((dir (file-name-as-directory (make-temp-file "eglot-trx-jar" t)))
+         (jar (expand-file-name "docs.jar" dir)))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name "java.base/demo" dir) t)
+          (with-temp-file (expand-file-name "java.base/demo/Thing.html" dir)
+            (insert "<p>caf\u00e9</p>"))
+          (let ((default-directory dir))
+            (should (eql 0 (call-process "zip" nil nil nil "-q" "-r" jar
+                                         "java.base"))))
+          (should (equal (eglot-trx-docview-test--jar-entry
+                          jar "java.base/demo/Thing.html")
+                         "<p>caf\u00e9</p>"))
+          (should (equal (eglot-trx-docview-test--jar-entry jar "demo/Thing.html")
+                         "<p>caf\u00e9</p>"))
+          (should-not (eglot-trx-docview-test--jar-entry jar "demo/Other.html"))
+          ;; Cancelled: the process is killed, and DONE is not called.
+          (let* ((called nil)
+                 (before (length (process-list)))
+                 (cancel (eglot-trx-docview-java--jar-entry
+                          jar "demo/Thing.html" (lambda (_) (setq called t)))))
+            (should (> (length (process-list)) before))
+            (funcall cancel)
+            (eglot-trx-docview-test--settle
+             (lambda () (= (length (process-list)) before)))
+            (should (= (length (process-list)) before))
+            (should-not called)
+            (should-not (get-buffer " *eglot-trx unzip*"))))
+      (delete-directory dir t))))
+
+(ert-deftest eglot-trx-docview-test-javadoc-cache ()
+  "Local Javadoc lookups are cached until the page changes."
+  (let* ((dir (file-name-as-directory (make-temp-file "eglot-trx-javadoc" t)))
+         (modern (expand-file-name "javadoc/modern" eglot-trx-docview-test--fixtures))
+         (eglot-trx-docview-network nil)
+         (eglot-trx-docview--cache (eglot-trx-cache-memory-create))
+         (eglot-trx-docview-java--cache nil)
+         (eglot-trx-docview-java-jdk-docs (list dir))
+         (page (expand-file-name "demo/Thing.html" dir))
+         (frob '(:kind method :member "frob" :params ("String")
+                 :package "demo" :class "Thing" :module "java.base"))
+         (parses 0)
+         (parse (symbol-function 'eglot-trx-docview-parse-html)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'eglot-trx-docview-parse-html)
+                   (lambda (html) (cl-incf parses) (funcall parse html))))
+          (copy-directory modern dir nil t t)
+          (let ((first (eglot-trx-docview-test--javadoc frob)))
+            (should (string-search "Frobs a string." (cdr first)))
+            (should (= parses 1))
+            (should (equal (eglot-trx-docview-test--javadoc frob) first))
+            (should (= parses 1))
+            ;; Another member of the page is another lookup.
+            (should (string-search
+                     "Frobs a list, n times."
+                     (cdr (eglot-trx-docview-test--javadoc
+                           (append '(:params ("List" "int")) frob)))))
+            (should (= parses 2))
+            ;; A changed page is read again.
+            (set-file-times page (time-add (current-time) 10))
+            (should (equal (eglot-trx-docview-test--javadoc frob) first))
+            (should (= parses 3)))
+          ;; The cache is bounded.
+          (dotimes (i (* 2 eglot-trx-docview-java--cache-size))
+            (eglot-trx-docview-test--javadoc
+             (append (list :member (format "m%d" i)) frob)))
+          (should (= (length eglot-trx-docview-java--cache)
+                     eglot-trx-docview-java--cache-size)))
       (delete-directory dir t))))
 
 (ert-deftest eglot-trx-docview-test-javadoc-download ()
@@ -1397,6 +1481,55 @@ declare function fetch(input: RequestInfo | URL): Promise<Response>;
         (should (equal (eglot-trx-docview-javascript-mdn-url
                         (qualified dom "fetch("))
                        "https://developer.mozilla.org/en-US/docs/Web/API/Window/fetch/index.json"))))))
+
+(ert-deftest eglot-trx-docview-test-js-lib-buffers ()
+  "Lib files are kept in a few buffers, read again when they change."
+  (eglot-trx-docview-test--with-lib dir
+    (let* ((eglot-trx-docview-javascript--lib-buffers nil)
+           (es5 (expand-file-name "lib.es5.d.ts" dir))
+           (dom (expand-file-name "lib.dom.d.ts" dir))
+           (format (eglot-trx-docview-test--decl es5 "format(")))
+      (unwind-protect
+          (let ((buffer (eglot-trx-docview-javascript--lib-buffer es5)))
+            (should (equal format '(("Intl" "DateTimeFormat") . "format")))
+            (should (equal (eglot-trx-docview-test--decl es5 "format(") format))
+            (should (eq (eglot-trx-docview-javascript--lib-buffer es5) buffer))
+            (should (buffer-local-value 'buffer-read-only buffer))
+            (should (equal (eglot-trx-docview-javascript--receiver-type
+                            dom "document")
+                           "Document"))
+            (should-not (eglot-trx-docview-javascript--receiver-type
+                         dom "window"))
+            ;; Changed: the same position is in another declaration now.
+            (with-temp-file es5
+              (insert "interface String {\n"
+                      (with-temp-buffer
+                        (insert-file-contents es5)
+                        (buffer-string))
+                      "}\n"))
+            (set-file-times es5 (time-add (current-time) 10))
+            (should (equal (eglot-trx-docview-test--decl es5 "format(")
+                           '(("String" "Intl" "DateTimeFormat") . "format")))
+            (should (eq (eglot-trx-docview-javascript--lib-buffer es5) buffer))
+            (with-temp-file dom
+              (insert "declare var window: Window;\n"))
+            (set-file-times dom (time-add (current-time) 10))
+            (should (equal (eglot-trx-docview-javascript--receiver-type
+                            dom "window")
+                           "Window"))
+            (should-not (eglot-trx-docview-javascript--receiver-type
+                         dom "document"))
+            ;; Only the latest few buffers are kept.
+            (dotimes (i (1+ eglot-trx-docview-javascript--lib-buffers-max))
+              (let ((file (expand-file-name (format "lib.x%d.d.ts" i) dir)))
+                (with-temp-file file (insert "declare var x: X;\n"))
+                (eglot-trx-docview-javascript--lib-buffer file)))
+            (should (= (length eglot-trx-docview-javascript--lib-buffers)
+                       eglot-trx-docview-javascript--lib-buffers-max))
+            (should-not (buffer-live-p buffer))
+            (should-not (eglot-trx-docview-javascript--lib-buffer
+                         (expand-file-name "missing.d.ts" dir))))
+        (mapc #'kill-buffer eglot-trx-docview-javascript--lib-buffers)))))
 
 (ert-deftest eglot-trx-docview-test-js-hover-declaration ()
   "Hovers name the member when the lib file cannot be read."

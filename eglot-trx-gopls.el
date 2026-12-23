@@ -110,11 +110,12 @@ For options that are part of the workspace configuration."
   (eglot--request (eglot--current-server-or-lose) :workspace/executeCommand
                   (eglot-trx-gopls--command-params command args)))
 
-(defun eglot-trx-gopls--execute-async (command args done)
+(defun eglot-trx-gopls--execute-async (command args done &optional server)
   "Run gopls COMMAND with ARGS, a list, without waiting.
-Call DONE with the result when gopls is done; report errors."
+Call DONE with the result when gopls is done; report errors.  The
+command goes to SERVER, by default the current buffer's server."
   (jsonrpc-async-request
-   (eglot--current-server-or-lose) :workspace/executeCommand
+   (or server (eglot--current-server-or-lose)) :workspace/executeCommand
    (eglot-trx-gopls--command-params command args)
    :success-fn done
    :error-fn (lambda (err)
@@ -448,8 +449,12 @@ Otherwise gopls runs the tests, and reports their output in messages."
 ARGS is a list whose first element has the :URI of the test file and
 the names of its :Tests and :Benchmarks."
   (if (not eglot-trx-gopls-run-tests-with-compile)
-      (eglot--request server :workspace/executeCommand
-                      (eglot-trx-gopls--command-params "gopls.run_tests" args))
+      (progn
+        (message "gopls: running tests...")
+        (eglot-trx-gopls--execute-async
+         "gopls.run_tests" args
+         (lambda (_) (message "gopls: tests done"))
+         server))
     (let ((arg (car args)))
       (eglot-trx-gopls--run-tests
        (file-name-directory (eglot-uri-to-path (plist-get arg :URI)))

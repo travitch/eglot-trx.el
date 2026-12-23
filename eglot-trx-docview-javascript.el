@@ -315,6 +315,58 @@ Return nil for other files."
           "\\|\\_<\\(?:var\\|let\\|const\\)[ \t]+\\([[:alnum:]_$]+\\)[ \t]*:\\)")
   "Regexp matching what opens a declaration's braces, with its name.")
 
+(defconst eglot-trx-docview-javascript--lib-buffers-max 4
+  "The number of declaration files kept in buffers.")
+
+(defvar eglot-trx-docview-javascript--lib-buffers nil
+  "Buffers of the declaration files read, most recently used first.")
+
+(defvar-local eglot-trx-docview-javascript--lib-mtime nil
+  "Modification time of the declaration file when this buffer read it.")
+
+(defvar-local eglot-trx-docview-javascript--lib-declarations nil
+  "Hash table of what was found at (LINE . CHARACTER) of this buffer.")
+
+(defvar-local eglot-trx-docview-javascript--lib-globals nil
+  "Hash table of the types of the global variables of this buffer, or nil.
+Made on first use, from the \"declare var NAME: TYPE;\" lines.")
+
+(defun eglot-trx-docview-javascript--lib-buffer (file)
+  "Return a buffer with the contents of the declaration file FILE, or nil.
+Return nil if FILE cannot be read.  The buffer is kept, read-only,
+with the syntax table of `js-mode' so that `syntax-ppss' caches what
+it parses, and read again when FILE changes.  Only the latest
+`eglot-trx-docview-javascript--lib-buffers-max' buffers are kept."
+  (when (file-readable-p file)
+    (let* ((file (expand-file-name file))
+           (mtime (file-attribute-modification-time (file-attributes file)))
+           (buffer (get-buffer-create
+                    (format " *eglot-trx-js-lib: %s*" file) t)))
+      (with-current-buffer buffer
+        (unless (equal mtime eglot-trx-docview-javascript--lib-mtime)
+          (let ((inhibit-read-only t))
+            (set-syntax-table js-mode-syntax-table)
+            (erase-buffer)
+            (insert-file-contents file)
+            (syntax-ppss-flush-cache (point-min))
+            (setq buffer-read-only t
+                  eglot-trx-docview-javascript--lib-mtime mtime
+                  eglot-trx-docview-javascript--lib-declarations
+                  (make-hash-table :test #'equal)
+                  eglot-trx-docview-javascript--lib-globals nil))))
+      (setq eglot-trx-docview-javascript--lib-buffers
+            (cons buffer
+                  (delq buffer (cl-remove-if-not
+                                #'buffer-live-p
+                                eglot-trx-docview-javascript--lib-buffers))))
+      (dolist (old (nthcdr eglot-trx-docview-javascript--lib-buffers-max
+                           eglot-trx-docview-javascript--lib-buffers))
+        (kill-buffer old))
+      (setq eglot-trx-docview-javascript--lib-buffers
+            (take eglot-trx-docview-javascript--lib-buffers-max
+                  eglot-trx-docview-javascript--lib-buffers))
+      buffer)))
+
 (defun eglot-trx-docview-javascript-declaration (file line character)
   "Return what the declaration file FILE declares at LINE and CHARACTER.
 LINE and CHARACTER are 0-based, at the declared name.  The value is
@@ -322,29 +374,42 @@ LINE and CHARACTER are 0-based, at the declared name.  The value is
 the enclosing interfaces, classes, namespaces and typed variables,
 outermost first, such as ((\"Intl\" \"DateTimeFormat\") . \"format\").
 Return nil if FILE cannot be read."
-  (when (file-readable-p file)
-    (with-temp-buffer
-      (insert-file-contents file)
+  (when-let* ((buffer (eglot-trx-docview-javascript--lib-buffer file)))
+    (with-current-buffer buffer
+      (let ((key (cons line character)))
+        (pcase (gethash key eglot-trx-docview-javascript--lib-declarations
+                        'unknown)
+          ('unknown
+           (puthash key (eglot-trx-docview-javascript--declaration-at
+                         line character)
+                    eglot-trx-docview-javascript--lib-declarations))
+          (found found))))))
+
+(defun eglot-trx-docview-javascript--declaration-at (line character)
+  "Return what the current buffer declares at LINE and CHARACTER.
+See `eglot-trx-docview-javascript-declaration'."
+  (save-excursion
+    (save-restriction
+      (widen)
       (goto-char (point-min))
       (forward-line line)
       (forward-char (min character (- (line-end-position) (point))))
       (when (looking-at eglot-trx-docview-javascript--ident)
         (let ((name (match-string-no-properties 0))
               (owners nil))
-          (with-syntax-table js-mode-syntax-table
-            (dolist (open (nth 9 (syntax-ppss)))
-              (when (eq (char-after open) ?{)
-                (let ((head (buffer-substring-no-properties
-                             (save-excursion (goto-char open)
-                                             (line-beginning-position))
-                             open)))
-                  (when (string-match eglot-trx-docview-javascript--declaration-re
-                                      head)
-                    (setq owners
-                          (append owners
-                                  (split-string (or (match-string 1 head)
-                                                    (match-string 2 head))
-                                                "\\." t))))))))
+          (dolist (open (nth 9 (syntax-ppss)))
+            (when (eq (char-after open) ?{)
+              (let ((head (buffer-substring-no-properties
+                           (save-excursion (goto-char open)
+                                           (line-beginning-position))
+                           open)))
+                (when (string-match eglot-trx-docview-javascript--declaration-re
+                                    head)
+                  (setq owners
+                        (append owners
+                                (split-string (or (match-string 1 head)
+                                                  (match-string 2 head))
+                                              "\\." t)))))))
           (cons owners name))))))
 
 (defun eglot-trx-docview-javascript--hover-text (hover)
@@ -396,14 +461,24 @@ TEXT starts with a signature such as \"(method) Array<number>.map<U>(...)\"."
 (defun eglot-trx-docview-javascript--receiver-type (file receiver)
   "Return the type of the global variable RECEIVER declared in FILE, or nil.
 Such as \"Document\" for \"document\", in lib.dom.d.ts."
-  (when (and receiver (file-readable-p file))
-    (with-temp-buffer
-      (insert-file-contents file)
-      (when (re-search-forward
-             (concat "^declare var " (regexp-quote receiver)
-                     ": \\([[:alnum:]_$]+\\);")
-             nil t)
-        (match-string-no-properties 1)))))
+  (when-let* ((buffer (and receiver
+                           (eglot-trx-docview-javascript--lib-buffer file))))
+    (with-current-buffer buffer
+      (unless eglot-trx-docview-javascript--lib-globals
+        (let ((globals (make-hash-table :test #'equal)))
+          (save-excursion
+            (save-restriction
+              (widen)
+              (goto-char (point-max))
+              ;; Backwards, so that the first declaration wins.
+              (while (re-search-backward
+                      "^declare var \\([[:alnum:]_$]+\\): \\([[:alnum:]_$]+\\);"
+                      nil t)
+                (puthash (match-string-no-properties 1)
+                         (match-string-no-properties 2)
+                         globals))))
+          (setq eglot-trx-docview-javascript--lib-globals globals)))
+      (gethash receiver eglot-trx-docview-javascript--lib-globals))))
 
 (defun eglot-trx-docview-javascript-builtin (kind declaration &optional receiver)
   "Return the built-in that DECLARATION of a lib file of KIND declares.

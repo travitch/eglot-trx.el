@@ -31,7 +31,8 @@
 ;; the `devdocs' source (DevDocs' "openjdk" documents).
 ;;
 ;; The `javadoc' source shows the item's Javadoc page, narrowed to the
-;; member.  It reads, in order:
+;; member.  It reads, in order (jars with unzip, asynchronously, and
+;; keeping the latest results):
 ;;
 ;; - local JDK documentation (`eglot-trx-docview-java-jdk-docs');
 ;; - the -javadoc.jar of the dependency, in ~/.m2, the Gradle cache or
@@ -489,30 +490,108 @@ ENTRY); jar entries are not checked."
                       (cons (file-name-nondirectory jar) (list 'jar jar path)))
                     (eglot-trx-docview-java--javadoc-jars javadoc)))))
 
-(defun eglot-trx-docview-java--jar-entry (jar entry)
-  "Return the contents of ENTRY of the JAR file, a string, or nil.
-Entries below a module directory, \"MODULE/ENTRY\", are found too."
-  (with-temp-buffer
-    (set-buffer-multibyte nil)
-    (let ((ok (cl-some
-               (lambda (pattern)
-                 (erase-buffer)
-                 (and (eql 0 (call-process eglot-trx-docview-java-unzip-program
-                                           nil '(t nil) nil "-p" jar pattern))
-                      (> (buffer-size) 0)))
-               (list entry (concat "*/" entry)))))
-      (when ok
-        (decode-coding-region (point-min) (point-max) 'utf-8)
-        (set-buffer-multibyte t)
-        (buffer-string)))))
+(defun eglot-trx-docview-java--jar-entry (jar entry done)
+  "Extract ENTRY of the JAR file asynchronously, then call DONE.
+DONE gets the contents of the entry, a string, or nil if the jar does
+not have it.  Entries below a module directory, \"MODULE/ENTRY\", are
+found too.  Return a function that cancels the extraction; DONE is
+never called before this returns."
+  (let ((proc nil) (cancelled nil))
+    (cl-labels
+        ((run (patterns)
+           (if (null patterns)
+               (funcall done nil)
+             (let ((buffer (generate-new-buffer " *eglot-trx unzip*" t))
+                   (errors (generate-new-buffer " *eglot-trx unzip errors*" t)))
+               (with-current-buffer buffer (set-buffer-multibyte nil))
+               (setq proc
+                     (make-process
+                      :name "eglot-trx-unzip"
+                      :buffer buffer
+                      :command (list eglot-trx-docview-java-unzip-program
+                                     "-p" jar (car patterns))
+                      :coding 'binary
+                      :connection-type 'pipe
+                      :noquery t
+                      :stderr errors
+                      :sentinel
+                      (lambda (p _event)
+                        (unless (process-live-p p)
+                          (let ((html
+                                 (and (not cancelled)
+                                      (eql 0 (process-exit-status p))
+                                      (buffer-live-p buffer)
+                                      (with-current-buffer buffer
+                                        (when (> (buffer-size) 0)
+                                          (decode-coding-region
+                                           (point-min) (point-max) 'utf-8)
+                                          (set-buffer-multibyte t)
+                                          (buffer-string))))))
+                            (eglot-trx-docview-java--kill-process-buffers
+                             buffer errors)
+                            (unless cancelled
+                              (if html
+                                  (funcall done html)
+                                (run (cdr patterns)))))))))))))
+      (run (list entry (concat "*/" entry)))
+      (lambda ()
+        (setq cancelled t)
+        (when (process-live-p proc)
+          (delete-process proc))))))
 
-(defun eglot-trx-docview-java--read-place (place)
-  "Return the HTML at the local PLACE, or nil if it is not there."
+(defun eglot-trx-docview-java--kill-process-buffers (&rest buffers)
+  "Kill BUFFERS, and the processes of those that have one."
+  (dolist (buffer buffers)
+    (when (buffer-live-p buffer)
+      (when-let* ((p (get-buffer-process buffer)))
+        (delete-process p))
+      (kill-buffer buffer))))
+
+(defun eglot-trx-docview-java--read-place (place done)
+  "Read the HTML at the local PLACE, then call DONE with it, or nil.
+A file is read at once, calling DONE before returning nil; a jar entry
+is extracted asynchronously, and the value is a function that cancels
+that."
   (pcase place
-    (`(file ,file) (with-temp-buffer
-                     (insert-file-contents file)
-                     (buffer-string)))
-    (`(jar ,jar ,entry) (eglot-trx-docview-java--jar-entry jar entry))))
+    (`(file ,file) (funcall done (with-temp-buffer
+                                   (insert-file-contents file)
+                                   (buffer-string)))
+                   nil)
+    (`(jar ,jar ,entry) (eglot-trx-docview-java--jar-entry jar entry done))))
+
+(defconst eglot-trx-docview-java--cache-size 16
+  "The number of local Javadoc lookups kept in the cache.")
+
+(defvar eglot-trx-docview-java--cache nil
+  "The latest local Javadoc lookups, most recent first.
+Each element is (KEY . RESULT): KEY, from
+`eglot-trx-docview-java--cache-key', and RESULT, `none' if no local
+place had the page, else a list of the payload.")
+
+(defun eglot-trx-docview-java--cache-key (javadoc places)
+  "Return the cache key of the lookup of JAVADOC in the local PLACES.
+That is JAVADOC and PLACES, each with the modification time of its
+file or jar, so that a changed file is read again."
+  (cons javadoc
+        (mapcar (lambda (place)
+                  (cons place (file-attribute-modification-time
+                               (file-attributes (nth 2 place)))))
+                places)))
+
+(defun eglot-trx-docview-java--cache-get (key)
+  "Return the cache entry (KEY . RESULT) of KEY, or nil."
+  (when-let* ((hit (assoc key eglot-trx-docview-java--cache)))
+    (setq eglot-trx-docview-java--cache
+          (cons hit (delq hit eglot-trx-docview-java--cache)))
+    hit))
+
+(defun eglot-trx-docview-java--cache-put (key result)
+  "Remember RESULT for KEY, forgetting the oldest entry beyond the size."
+  (setq eglot-trx-docview-java--cache
+        (take eglot-trx-docview-java--cache-size
+              (cons (cons key result)
+                    (cl-remove key eglot-trx-docview-java--cache
+                               :key #'car :test #'equal)))))
 
 ;;;; Extracting
 
@@ -621,47 +700,83 @@ URL is the base for links; WHERE describes where the page is."
 
 (defun eglot-trx-docview-java--request (subject done)
   "Find the Javadoc of SUBJECT's :javadoc, then call DONE.
-A local page is read at once; otherwise the web page is fetched."
+The local places are tried in order, jars asynchronously; if none has
+the page, the web page is fetched.  What the local places have is
+cached.  Return a function that cancels the request, or nil."
   (let* ((javadoc (plist-get subject :javadoc))
          (web (and javadoc (eglot-trx-docview-java-web-url javadoc)))
-         (local nil))
-    (cond
-     ((null javadoc) (funcall done 'ok nil) nil)
-     ((condition-case err
-          (setq local
-                (cl-loop for (where . place)
-                         in (eglot-trx-docview-java-local-pages javadoc)
-                         for html = (eglot-trx-docview-java--read-place place)
-                         when html
-                         return (list html where place)))
-        (error (setq local (list 'error (error-message-string err)))))
-      (pcase-let ((`(,html ,where ,place) local))
-        (if (eq html 'error)
-            (funcall done 'error where)
-          (condition-case err
-              (funcall done 'ok
-                       (eglot-trx-docview-java--payload
-                        javadoc html
-                        ;; Links of a jar's pages cannot be followed:
-                        ;; point them at the web copy, if any.
-                        (pcase place
-                          (`(file ,file) (concat "file://" file))
-                          (_ web))
-                        where))
-            (error (funcall done 'error (error-message-string err))))))
-      nil)
-     (web
-      (eglot-trx-docview-fetch
-       web
-       (lambda (status body)
-         (if (not (and (eq status 'ok) body))
-             (funcall done status body)
+         (places nil) (key nil) (hit nil)
+         (cancel nil) (dead nil))
+    (cl-labels
+        ((finish (status payload)
+           (unless dead
+             (setq dead t)
+             (funcall done status payload)))
+         (from-web ()
+           (if (not web)
+               (finish 'ok nil)
+             (setq cancel
+                   (eglot-trx-docview-fetch
+                    web
+                    (lambda (status body)
+                      (if (not (and (eq status 'ok) body))
+                          (finish status body)
+                        (condition-case err
+                            (finish 'ok (eglot-trx-docview-java--payload
+                                         javadoc body web
+                                         (eglot-trx-docview-java--describe-url
+                                          web)))
+                          (error (finish 'error
+                                         (error-message-string err))))))))))
+         (found (html where place)
            (condition-case err
-               (funcall done 'ok (eglot-trx-docview-java--payload
-                                  javadoc body web
-                                  (eglot-trx-docview-java--describe-url web)))
-             (error (funcall done 'error (error-message-string err))))))))
-     (t (funcall done 'ok nil) nil))))
+               (let ((payload (eglot-trx-docview-java--payload
+                               javadoc html
+                               ;; Links of a jar's pages cannot be
+                               ;; followed: point them at the web copy,
+                               ;; if any.
+                               (pcase place
+                                 (`(file ,file) (concat "file://" file))
+                                 (_ web))
+                               where)))
+                 (eglot-trx-docview-java--cache-put key (list payload))
+                 (finish 'ok payload))
+             (error (finish 'error (error-message-string err)))))
+         (try (rest)
+           (unless dead
+             (condition-case err
+                 (if (null rest)
+                     (progn
+                       (when places
+                         (eglot-trx-docview-java--cache-put key 'none))
+                       (from-web))
+                   (pcase-let* ((`(,where . ,place) (car rest))
+                                (c (eglot-trx-docview-java--read-place
+                                    place
+                                    (lambda (html)
+                                      (if html
+                                          (found html where place)
+                                        (try (cdr rest)))))))
+                     ;; A file is read at once, and the next place may
+                     ;; have been tried already.
+                     (when c (setq cancel c))))
+               (error (finish 'error (error-message-string err)))))))
+      (cond
+       ((null javadoc) (finish 'ok nil))
+       ((condition-case err
+            (progn
+              (setq places (eglot-trx-docview-java-local-pages javadoc)
+                    key (eglot-trx-docview-java--cache-key javadoc places)
+                    hit (and places (eglot-trx-docview-java--cache-get key)))
+              nil)
+          (error (finish 'error (error-message-string err)) t)))
+       ((eq (cdr hit) 'none) (from-web))
+       (hit (finish 'ok (cadr hit)))
+       (t (try places)))
+      (unless dead
+        (lambda ()
+          (setq dead t)
+          (when cancel (funcall cancel)))))))
 
 (defun eglot-trx-docview-java--render (payload)
   "Render the Javadoc PAYLOAD of `eglot-trx-docview-java--request'."

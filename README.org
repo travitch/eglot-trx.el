@@ -296,8 +296,10 @@ then use only local documentation, ~npm~ only installed packages, and ~pypi~,
 HTML is parsed in a separate Emacs process, so that a page exploiting a bug of
 the parser (libxml2) does not get at yours. The process has no network access,
 sees Emacs's installation and system libraries but not your home directory
-(unless Emacs is installed there: then only those directories), and can't write
-files. ~eglot-trx-sandbox-backend~ chooses how it is confined:
+(unless Emacs is installed there: then only those directories), and can neither
+write files nor start programs. On Linux, a filter also refuses all system calls
+but the few it needs, so that there is less of the kernel to attack.
+~eglot-trx-sandbox-backend~ chooses how it is confined:
 
 - ~auto~ (default): by operating system, ~bwrap~ on Linux, ~sandbox-exec~ on
   macOS. On Windows there is no sandbox, and a warning says so once per session.
@@ -312,8 +314,110 @@ If Emacs needs libraries in unusual places to start, add them to
 ~eglot-trx-sandbox-timeout~ seconds (10), and when not used for
 ~eglot-trx-sandbox-idle-timeout~ seconds (60).
 
-Only HTML parsing is sandboxed: fetching pages, parsing JSON and highlighting
-code examples (with tree-sitter, in tree-sitter modes) happen in your Emacs.
+Of the documentation view, only HTML parsing is sandboxed: fetching pages,
+parsing JSON and highlighting code examples (with tree-sitter, in tree-sitter
+modes) happen in your Emacs.
+
+*** Language servers
+
+Language servers run code of your projects, such as build scripts and procedural
+macros. ~eglot-trx-sandbox-mode~ makes Eglot run them in a sandbox, too:
+
+#+begin_src emacs-lisp
+(eglot-trx-sandbox-mode 1)
+#+end_src
+
+This covers ty, zuban, rust-analyzer, jdtls, the TypeScript 7 server, clangd,
+gopls and stratalsp, each with a profile of that name (~typescript~ for the
+TypeScript server), as listed in ~eglot-trx-sandbox-servers~. Remove a server
+from it to run it as usual. That is also how all others run, and those on remote
+machines. The mode is for servers started from then on (=M-x eglot-reconnect=
+restarts one); =M-x eglot-trx-status= shows the profile of the current one. If the
+sandbox does not work, the servers in the list do not start. A server
+
+- can read the project, but not change it: Emacs makes the changes it proposes.
+  The exceptions are =Cargo.lock= (created if missing), clangd's index in
+  =.cache/clangd=, and jdtls, whose builds write into the project, except =.git=.
+  jdtls can thus change build files and scripts that you may run later.
+- has no network access. It sees the dependencies that you downloaded, but
+  cannot download any: run ~cargo fetch~, ~go mod download~ or the like yourself.
+- sees nothing else of your home directory than toolchains and downloaded
+  dependencies, without credentials. It has a home directory of its own for each
+  project, in ~eglot-trx-sandbox-home-directory~. Caches are there, so servers
+  index projects again the first time; delete the directory to free the space.
+- only gets the environment variables in its profile.
+
+The project is what =project.el= says, as for Eglot itself: its root, and its
+external roots (~project-vc-external-roots-function~), which can only be read. None
+may be or contain your home directory. Without version control, Eglot takes the
+directory of the file you visit for the project; if files above it matter, such
+as =Cargo.toml=, tell =project.el=:
+
+#+begin_src emacs-lisp
+(setq project-vc-extra-root-markers '("Cargo.toml" "go.mod"))
+#+end_src
+
+This also makes subdirectories of repositories with such files projects of their
+own, for all of Emacs. In a workspace, the server then does not see the other
+members; to avoid that, use a file that only the main directory has, such as an
+empty =.project-root=.
+
+Other files that a server needs, whatever the project, can have an entry
+in ~eglot-trx-sandbox-profiles~:
+
+#+begin_src emacs-lisp
+(setq eglot-trx-sandbox-profiles
+      '((rust-analyzer :read ("~/src/shared-crates"))
+        (gopls :environment ("GOFLAGS=-tags=integration"))
+        ;; Let Gradle download, and share its cache.
+        (jdtls :network outbound :write ("~/.gradle/caches" "~/.gradle/wrapper"))))
+#+end_src
+
+Be careful with ~:network~ and ~:write~: together with the project's code, the
+former lets it be sent elsewhere, and what is written to a shared cache is used
+outside of the sandbox. Commands that Emacs itself runs, such as tests started
+from a code lens, are not in the sandbox.
+
+*** Profiles
+
+What a sandboxed process may do is a profile: ~html-parser~, those of the
+language servers above, and ~language-server~, which these inherit from.
+~eglot-trx-sandbox-profiles~ changes profiles and adds new ones, which mean the
+same on Linux and macOS. This adds one for another server:
+
+#+begin_src emacs-lisp
+(setq eglot-trx-sandbox-profiles
+      '((lua :inherit language-server
+             :home "lua"
+             :read ("~/.luarocks" (env "LUA_PATH_DIR" nil))
+             :capabilities (subprocesses))))
+(add-to-list 'eglot-trx-sandbox-servers '(lua "lua-language-server"))
+#+end_src
+
+- ~:capabilities~ are ~subprocesses~, ~jit~, ~debug~ and ~nested-sandbox~.
+  ~language-server~ has none of them.
+- ~:project~, the access to the project, is ~nil~, ~read~ or ~write~.
+- ~:network~ is ~nil~, ~loopback~, ~outbound~ or ~full~.
+- ~:read~ and ~:write~ are files and directories; ~libraries~, ~system~ and ~emacs~
+  stand for those of the system and of Emacs, ~program~ for the program run. There
+  are also forms for files that depend on the project or the environment.
+- ~:home~ names a private home directory for each project, kept for caches and the
+  like, and ~:tmp~ gives a private directory for temporary files.
+- ~:environment~ names the variables passed on, and ~:memory~ limits memory.
+- ~:bwrap~ and ~:seatbelt~ add system calls, options and rules specific to one of
+  the systems.
+
+The systems differ in what they can enforce.
+~M-x eglot-trx-sandbox-describe-profile~ shows how each setting of a profile
+fares on yours: for instance, bubblewrap cannot allow only outgoing connections, and macOS
+can neither limit memory nor hide the names of files. If a profile's restriction
+is not enforced, there is a warning, or an error if the profile has ~:strict t~,
+unless it is listed in ~:accept~. If a capability is not available, as
+~nested-sandbox~ on macOS, the program does not run.
+
+~C-h f eglot-trx-sandbox-define-profile~ has the details. ~eglot-trx-sandbox-wrap~
+returns the command running a program with a profile. System calls are filtered
+with ~bwrap~ only, on x86-64, AArch64 and 64-bit RISC-V.
 
 ** Writing sources
 

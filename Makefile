@@ -3,7 +3,7 @@ EASK ?= eask
 UNIT_TESTS = $(wildcard test/*-test.el)
 INTEGRATION_TESTS = $(wildcard test/*-integration.el)
 
-.PHONY: all deps compile test test-integration lint checkdoc package-lint clean
+.PHONY: all deps compile test test-integration test-integration-sandbox lint checkdoc package-lint clean
 
 all: compile lint test
 
@@ -25,6 +25,10 @@ test: compile
 # $EGLOT_TRX_STRATALSP.
 test-integration: compile
 	$(EASK) test ert $(INTEGRATION_TESTS)
+
+# The same, with the servers in the sandbox.
+test-integration-sandbox: compile
+	$(EASK) test ert test/eglot-trx-sandbox-on.el $(INTEGRATION_TESTS)
 
 lint: checkdoc package-lint
 

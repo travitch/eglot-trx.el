@@ -374,6 +374,22 @@ from the beginning of the buffer each time: use this for many."
     (cons (point-of (plist-get range :start))
           (point-of (plist-get range :end)))))
 
+(defun eglot-trx-server-command (server)
+  "Return the command line of SERVER, a list of strings, or nil.
+If it runs in a sandbox (see `eglot-trx-sandbox-mode'), this is the
+server's own command, not that of the sandbox."
+  (when-let* ((proc (ignore-errors (jsonrpc--process server)))
+              (command (process-command proc))
+              ((consp command)))
+    (or (cdr (eglot-trx--command-sandbox command)) command)))
+
+(defun eglot-trx--command-sandbox (command)
+  "Return the sandbox that COMMAND, a list, starts, or nil.
+The value is (PROFILE . SANDBOXED-COMMAND)."
+  (and (stringp (car command))
+       (not (string-empty-p (car command)))
+       (get-text-property 0 'eglot-trx-sandbox (car command))))
+
 (defun eglot-trx-server-command-p (server program &rest args)
   "Non-nil if SERVER's command line runs the executable PROGRAM.
 Useful before initialization, when the server's name is not yet
@@ -382,9 +398,7 @@ known.  Matches PROGRAM anywhere in the command, so wrappers such as
 appear in the command line, verbatim, after PROGRAM: for programs
 that are only a language server with some option, such as \"tsc
 --lsp\"."
-  (when-let* ((proc (ignore-errors (jsonrpc--process server)))
-              (cmd (process-command proc))
-              (tail (cl-loop for rest on cmd
+  (when-let* ((tail (cl-loop for rest on (eglot-trx-server-command server)
                              for arg = (car rest)
                              when (and (stringp arg)
                                        (equal (file-name-nondirectory arg)
@@ -868,6 +882,12 @@ Which extensions are used where is controlled by
                          (or (eglot-trx-server-name server)
                              (jsonrpc-name server))
                        "none")))
+      (when-let* ((process (and server
+                                (ignore-errors (jsonrpc--process server))))
+                  (command (process-command process))
+                  ((consp command)))
+        (princ (format "Sandbox: %s\n\n"
+                       (or (car (eglot-trx--command-sandbox command)) "none"))))
       (if (null names)
           (princ "No extensions are enabled for this mode.\n")
         (dolist (name names)

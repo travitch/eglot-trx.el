@@ -86,6 +86,7 @@ rather than buffers can use ~eglot-trx-enabled-for-server-p~.
 make deps              # once: install package-lint
 make all               # compile, checkdoc, package-lint, unit tests
 make test-integration  # against real servers (skipped if not installed)
+make test-integration-sandbox # the same, with the servers in the sandbox
 #+end_src
 
 The integration tests run against ty, zuban, rust-analyzer, jdtls,

@@ -63,12 +63,11 @@
 Before initialization, judge by its command line: an executable named
 clangd, or clangd-VERSION as some distributions install it."
   (or (member (eglot-trx-server-name server) eglot-trx-clangd--server-names)
-      (when-let* ((proc (ignore-errors (jsonrpc--process server))))
-        (cl-some (lambda (arg)
-                   (and (stringp arg)
-                        (string-match-p "\\`clangd\\(?:-[0-9.]+\\)?\\'"
-                                        (file-name-nondirectory arg))))
-                 (process-command proc)))))
+      (cl-some (lambda (arg)
+                 (and (stringp arg)
+                      (string-match-p "\\`clangd\\(?:-[0-9.]+\\)?\\'"
+                                      (file-name-nondirectory arg))))
+               (eglot-trx-server-command server))))
 
 (defun eglot-trx-clangd--buffer (server uri)
   "Return the buffer of SERVER visiting URI, or nil."

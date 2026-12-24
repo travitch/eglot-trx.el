@@ -96,12 +96,11 @@ Before initialization, judge by its command line: the jdtls launcher
 script, or Java running the Equinox launcher jar."
   (or (member (eglot-trx-server-name server) eglot-trx-jdtls--server-names)
       (eglot-trx-server-command-p server "jdtls")
-      (when-let* ((proc (ignore-errors (jsonrpc--process server))))
-        (cl-some (lambda (arg)
-                   (and (stringp arg)
-                        (string-match-p "org\\.eclipse\\.equinox\\.launcher"
-                                        arg)))
-                 (process-command proc)))))
+      (cl-some (lambda (arg)
+                 (and (stringp arg)
+                      (string-match-p "org\\.eclipse\\.equinox\\.launcher"
+                                      arg)))
+               (eglot-trx-server-command server))))
 
 (defun eglot-trx-jdtls--live-servers ()
   "Return the running jdtls servers."

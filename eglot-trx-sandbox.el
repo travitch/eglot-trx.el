@@ -22,11 +22,12 @@
 ;; Parsers written in C, such as libxml2, are not something to run on
 ;; web pages in the Emacs one works in.  `eglot-trx-sandbox-parse-html'
 ;; runs them in a subprocess instead: a batch Emacs running
-;; eglot-trx-sandbox-worker.el, without network access, which can read
+;; eglot-trx-sandbox-worker.el, confined by the profile `html-parser' of
+;; eglot-trx-sandbox-profile.el.  It has no network access, can read
 ;; Emacs's installation and system libraries, but not the home
-;; directory, and write nothing.  `eglot-trx-sandbox-backend' says how
-;; it is confined.  It gets its input in a temporary directory of its
-;; own, and answers on its standard output.
+;; directory, and can neither write files nor start programs.  It gets
+;; its input in a temporary directory of its own, and answers on its
+;; standard output.
 ;;
 ;; The subprocess is started when needed and reused, but not for long,
 ;; so that a page that takes it over cannot tamper with many others.
@@ -39,38 +40,17 @@
 
 (require 'cl-lib)
 (require 'subr-x)
-(require 'eglot-trx)
-
-(defgroup eglot-trx-sandbox nil
-  "Parsing untrusted data in a sandboxed process."
-  :group 'eglot-trx
-  :prefix "eglot-trx-sandbox-")
-
-(defcustom eglot-trx-sandbox-backend 'auto
-  "How the process parsing untrusted data, such as web pages, is confined.
-`bwrap' uses bubblewrap (Linux), `sandbox-exec' the program of that
-name (macOS); if the program is missing, parsing fails.  `none' runs
-the process unconfined.  `auto' is `bwrap' on GNU/Linux, `sandbox-exec'
-on macOS, and on Windows `none', with a warning; on other systems
-parsing fails, and `none' must be chosen explicitly."
-  :type '(choice (const :tag "By operating system" auto)
-                 (const :tag "bubblewrap" bwrap)
-                 (const :tag "sandbox-exec" sandbox-exec)
-                 (const :tag "No sandbox" none)))
-
-(defcustom eglot-trx-sandbox-extra-paths nil
-  "More files and directories that the sandboxed process may read.
-System libraries and Emacs's installation are found automatically; add
-to these if Emacs needs libraries in unusual places to start."
-  :type '(repeat file))
+(require 'eglot-trx-sandbox-profile)
 
 (defcustom eglot-trx-sandbox-timeout 10
   "Seconds after which the process is killed if it has not answered."
-  :type 'number)
+  :type 'number
+  :group 'eglot-trx-sandbox)
 
 (defcustom eglot-trx-sandbox-idle-timeout 60
   "Seconds after which the process is stopped if it is not used."
-  :type 'number)
+  :type 'number
+  :group 'eglot-trx-sandbox)
 
 (defconst eglot-trx-sandbox--max-requests 20
   "The number of requests after which the process is replaced.")
@@ -78,137 +58,22 @@ to these if Emacs needs libraries in unusual places to start."
 (defconst eglot-trx-sandbox--max-answer (* 64 1024 1024)
   "The size in bytes of the largest answer accepted.")
 
-(defconst eglot-trx-sandbox--max-memory (* 2 1024 1024 1024)
-  "The address space of the process in bytes, if prlimit is available.")
-
-;;;; Backends
-
-(defvar eglot-trx-sandbox--warned nil
-  "Non-nil once the user was warned that there is no sandbox.")
-
-(defun eglot-trx-sandbox--backend ()
-  "Return the backend to use: `bwrap', `sandbox-exec' or `none'.
-Signal an error if `eglot-trx-sandbox-backend' is `auto' and there is
-none for this system."
-  (if (not (eq eglot-trx-sandbox-backend 'auto))
-      eglot-trx-sandbox-backend
-    (pcase system-type
-      ('gnu/linux 'bwrap)
-      ('darwin 'sandbox-exec)
-      ((or 'windows-nt 'cygwin 'ms-dos)
-       (unless eglot-trx-sandbox--warned
-         (setq eglot-trx-sandbox--warned t)
-         (display-warning
-          'eglot-trx
-          (concat "There is no sandbox for Windows: documentation pages are"
-                  " parsed in an unconfined process.  Set"
-                  " `eglot-trx-sandbox-backend' to `none' to accept this and"
-                  " silence the warning.")))
-       'none)
-      (_ (error "No sandbox for %s; to parse without one, set %s to `none'"
-                system-type 'eglot-trx-sandbox-backend)))))
-
-(defun eglot-trx-sandbox--program (name guidance)
-  "Return the absolute name of the program NAME.
-If it is not installed, signal an error with GUIDANCE."
-  (or (executable-find name)
-      (error "Program `%s' not found: %s, or set %s to `none' to do without a sandbox"
-             name guidance 'eglot-trx-sandbox-backend)))
-
 (defun eglot-trx-sandbox--worker-file ()
   "Return the file with the program of the process."
   (or (locate-library "eglot-trx-sandbox-worker")
       (error "Cannot find eglot-trx-sandbox-worker.el")))
 
-(defun eglot-trx-sandbox--emacs ()
-  "Return the file name of this Emacs, symbolic links resolved."
-  (file-truename (expand-file-name invocation-name invocation-directory)))
-
-(defun eglot-trx-sandbox--readable-paths (directory)
-  "Return the paths, besides the system's, that the process must read.
-These are the parts of Emacs's installation, which may be anywhere, the
-program, DIRECTORY and `eglot-trx-sandbox-extra-paths'."
-  (delete-dups
-   (cl-loop for path in `(,(file-name-directory (eglot-trx-sandbox--emacs))
-                          ,lisp-directory ,data-directory ,exec-directory
-                          ;; The system's directory of native code.
-                          ,@(last (bound-and-true-p native-comp-eln-load-path))
-                          ,(eglot-trx-sandbox--worker-file)
-                          ,directory
-                          ,@eglot-trx-sandbox-extra-paths)
-            when path
-            collect (directory-file-name (expand-file-name path)))))
-
-(defun eglot-trx-sandbox--emacs-command (worker)
-  "Return the command running the program in the file WORKER."
-  (list (eglot-trx-sandbox--emacs) "-Q" "--batch"
-        ;; Compiling would need to run and write other things.
-        "--eval" "(setq native-comp-jit-compilation nil)"
-        "-l" worker "-f" "eglot-trx-sandbox-worker-main"))
-
-(defun eglot-trx-sandbox--bwrap-command (directory)
-  "Return the command running the process with bubblewrap.
+(defun eglot-trx-sandbox--command (directory)
+  "Return the command running the process, and its environment, as a cons.
 DIRECTORY is that of its input."
-  (let ((bwrap (eglot-trx-sandbox--program
-                "bwrap" "install bubblewrap (the package `bubblewrap' of most distributions)"))
-        (prlimit (executable-find "prlimit")))
-    (append
-     (when prlimit
-       (list prlimit (format "--as=%d" eglot-trx-sandbox--max-memory)
-             "--core=0" "--"))
-     (list bwrap "--unshare-all" "--die-with-parent" "--new-session"
-           "--cap-drop" "ALL")
-     (cl-loop for path in (append '("/usr" "/lib" "/lib64" "/etc/ld.so.cache"
-                                    "/nix/store" "/gnu/store")
-                                  (eglot-trx-sandbox--readable-paths directory))
-              append (list "--ro-bind-try" path path))
-     (list "--dev" "/dev" "--remount-ro" "/dev" "--remount-ro" "/"
-           "--chdir" "/" "--")
-     (eglot-trx-sandbox--emacs-command (eglot-trx-sandbox--worker-file)))))
-
-(defun eglot-trx-sandbox--seatbelt-profile (directory)
-  "Return the profile for sandbox-exec, a string.
-DIRECTORY is that of the process's input."
-  (cl-flet ((rules (paths)
-              ;; Rules apply to names without symbolic links.
-              (mapconcat (lambda (path)
-                           (let ((name (file-truename path)))
-                             (format "(%s %S)"
-                                     (if (file-directory-p name) "subpath" "literal")
-                                     (substring-no-properties name))))
-                         paths " ")))
-    (concat
-     "(version 1)\n(deny default)\n"
-     ;; What any program needs to start.
-     "(import \"system.sb\")\n"
-     "(deny network*)\n"
-     (format "(allow process-exec (literal %S))\n" (eglot-trx-sandbox--emacs))
-     "(allow sysctl-read)\n"
-     ;; Names and attributes, but not contents, to follow symbolic links.
-     "(allow file-read-metadata)\n"
-     (format "(allow file-read* (literal \"/\") %s)\n"
-             (rules (append (cl-remove-if-not
-                             #'file-exists-p
-                             ;; Libraries of the system, Homebrew,
-                             ;; MacPorts and Nix.
-                             '("/usr/lib" "/usr/share" "/System/Library"
-                               "/usr/local" "/opt/homebrew" "/opt/local"
-                               "/nix/store"))
-                            (eglot-trx-sandbox--readable-paths directory)))))))
-
-(defun eglot-trx-sandbox--command (backend directory)
-  "Return the command running the process with BACKEND.
-DIRECTORY is that of its input."
-  (pcase backend
-    ('bwrap (eglot-trx-sandbox--bwrap-command directory))
-    ('sandbox-exec
-     (append (list (eglot-trx-sandbox--program
-                    "sandbox-exec" "it should come with macOS, in /usr/bin")
-                   "-p" (eglot-trx-sandbox--seatbelt-profile directory))
-             (eglot-trx-sandbox--emacs-command
-              (file-truename (eglot-trx-sandbox--worker-file)))))
-    ('none (eglot-trx-sandbox--emacs-command (eglot-trx-sandbox--worker-file)))
-    (_ (error "Unknown `eglot-trx-sandbox-backend': %S" backend))))
+  (let ((worker (file-truename (eglot-trx-sandbox--worker-file))))
+    (eglot-trx-sandbox-wrap
+     'html-parser
+     (list (eglot-trx-sandbox--emacs) "-Q" "--batch"
+           ;; Compiling would need to run and write other things.
+           "--eval" "(setq native-comp-jit-compilation nil)"
+           "-l" worker "-f" "eglot-trx-sandbox-worker-main")
+     :read (list worker directory))))
 
 ;;;; The process
 
@@ -242,21 +107,18 @@ SECONDS nil plans nothing."
   "Start and return the process, confined by BACKEND."
   (let* ((directory (file-truename (make-temp-file "eglot-trx-sandbox" t)))
          (default-directory (if (eq backend 'none) temporary-file-directory "/"))
-         ;; Nothing secret in the environment; but Windows programs do
-         ;; not run without some of it.
-         (process-environment (if (eq backend 'none) process-environment
-                                '("LANG=C.UTF-8" "PATH=/usr/bin:/bin")))
          (errors (generate-new-buffer " *eglot-trx-sandbox errors*" t))
          (process (condition-case err
-                      (make-process :name "eglot-trx-sandbox"
-                                    :command (eglot-trx-sandbox--command
-                                              backend directory)
-                                    :coding 'binary
-                                    :connection-type 'pipe
-                                    :noquery t
-                                    :stderr errors
-                                    :filter #'eglot-trx-sandbox--filter
-                                    :sentinel #'eglot-trx-sandbox--sentinel)
+                      (pcase-let ((`(,command . ,process-environment)
+                                   (eglot-trx-sandbox--command directory)))
+                        (make-process :name "eglot-trx-sandbox"
+                                      :command command
+                                      :coding 'binary
+                                      :connection-type 'pipe
+                                      :noquery t
+                                      :stderr errors
+                                      :filter #'eglot-trx-sandbox--filter
+                                      :sentinel #'eglot-trx-sandbox--sentinel))
                     (error (delete-directory directory t)
                            (kill-buffer errors)
                            (signal (car err) (cdr err))))))

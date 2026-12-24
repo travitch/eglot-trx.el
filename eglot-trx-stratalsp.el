@@ -98,12 +98,11 @@ own in the server's :initializationOptions wins."
 (defun eglot-trx-stratalsp--executable (server)
   "Return the stratalsp executable SERVER runs.
 Fall back to the one on the variable `exec-path'."
-  (or (when-let* ((proc (ignore-errors (jsonrpc--process server))))
-        (cl-find-if (lambda (arg)
-                      (and (stringp arg)
-                           (equal (file-name-nondirectory arg)
-                                  eglot-trx-stratalsp--program)))
-                    (process-command proc)))
+  (or (cl-find-if (lambda (arg)
+                    (and (stringp arg)
+                         (equal (file-name-nondirectory arg)
+                                eglot-trx-stratalsp--program)))
+                  (eglot-trx-server-command server))
       (executable-find eglot-trx-stratalsp--program)
       (user-error "Cannot find the %s executable"
                   eglot-trx-stratalsp--program)))

@@ -1,0 +1,567 @@
+;;; eglot-trx-sandbox-profile-test.el --- Unit tests for sandbox profiles  -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; Tests of what profiles mean, and of programs confined by them.  Those
+;; that confine programs are skipped if there is no sandbox that works
+;; here.  What sandbox-exec is told is tested everywhere, but that it
+;; does as told only on macOS.
+
+;;; Code:
+
+(require 'ert)
+(require 'cl-lib)
+(require 'eglot-trx-sandbox-profile)
+
+(defmacro eglot-trx-sandbox-profile-test--with (profiles &rest body)
+  "Run BODY with only the PROFILES, an alist, defined, and collect warnings.
+In BODY, `warnings' are those shown, last first."
+  (declare (indent 1) (debug t))
+  `(let ((eglot-trx-sandbox--defined ,profiles)
+         (eglot-trx-sandbox-profiles nil)
+         (eglot-trx-sandbox--limits-warned nil)
+         (warnings nil))
+     (ignore warnings)
+     (cl-letf (((symbol-function 'display-warning)
+                (lambda (_ message &rest _) (push message warnings))))
+       ,@body)))
+
+(ert-deftest eglot-trx-sandbox-profile-test-inheritance ()
+  "Profiles add to lists inherited, and replace the rest."
+  (eglot-trx-sandbox-profile-test--with
+      '((base :base general :read (system) :memory 1 :network full
+              :bwrap (:allow (numa) :options ("--a")))
+        (child :inherit base :read ("/a") :network nil :capabilities (debug)
+               :bwrap (:allow (tracing))))
+    (cl-flet ((get (name property)
+                (plist-get (eglot-trx-sandbox-profile name) property)))
+      (should (equal (get 'child :read) '(system "/a")))
+      (should (equal (get 'child :memory) 1))
+      (should-not (get 'child :network))
+      (should (eq 'full (get 'base :network)))
+      (should (equal (get 'child :bwrap)
+                     '(:allow (numa tracing) :options ("--a"))))
+      ;; Users change profiles, also those that others inherit from.
+      (setq eglot-trx-sandbox-profiles
+            '((child :read ("/b") :memory nil)
+              (base :read ("/c"))
+              (own :inherit child :write ("/d"))))
+      (should (equal (get 'child :read) '(system "/c" "/a" "/b")))
+      (should-not (get 'child :memory))
+      (should (equal (get 'own :write) '("/d")))
+      (should (equal (get 'own :capabilities) '(debug)))
+      ;; The definitions are as they were.
+      (setq eglot-trx-sandbox-profiles nil)
+      (should (equal (get 'child :read) '(system "/a"))))))
+
+(ert-deftest eglot-trx-sandbox-profile-test-errors ()
+  "Mistakes in profiles are errors, rather than less confinement."
+  (dolist (properties '((:bsae general) (:base typo) (:read (system))
+                        (:base general :network t)
+                        (:base general :capabilities (typo))
+                        (:base general :accept (typo))
+                        (:base general :home "../x")
+                        (:base general :home "a/b")
+                        (:base general :home t)
+                        (:base general :bwrap (:typo 1))
+                        (:base general :bwrap (:rules nil))
+                        (:base general :inherit missing)
+                        (:base general :inherit test)))
+    (eglot-trx-sandbox-profile-test--with `((test . ,properties))
+      (ert-info ((format "%S" properties))
+        (should-error (eglot-trx-sandbox-profile 'test)))))
+  (should-error (eglot-trx-sandbox-profile 'missing))
+  (should-error (eglot-trx-sandbox--expand-paths '(sytem) 'bwrap)))
+
+(ert-deftest eglot-trx-sandbox-profile-test-filter ()
+  "Capabilities open the groups of system calls they need, and no others."
+  (cl-flet ((allowed (group &rest profile)
+              (let ((settings (eglot-trx-sandbox--bwrap-settings profile)))
+                (or (memq group (plist-get settings :allow))
+                    (pcase (plist-get settings :system-calls)
+                      (`(allow-except . ,items) (not (memq group items)))
+                      (`(deny-except . ,items) (memq group items)))))))
+    (dolist (group '(processes signals sockets writable-code debug namespaces
+                               mount kernel timers))
+      (should-not (allowed group :base 'minimal)))
+    (dolist (group '(processes writable-code debug namespaces mount kernel))
+      (should-not (allowed group :base 'general)))
+    (dolist (group '(signals sockets timers))
+      (should (allowed group :base 'general)))
+    (dolist (base '(minimal general))
+      (pcase-dolist (`(,capability . ,groups)
+                     '((subprocesses processes signals) (jit writable-code)
+                       (debug debug) (nested-sandbox namespaces mount)))
+        (dolist (group groups)
+          (should (allowed group :base base :capabilities (list capability))))
+        (should-not (allowed 'kernel :base base
+                             :capabilities (list capability))))
+      (should (allowed 'sockets :base base :network 'loopback))
+      (should (allowed 'numa :base base :bwrap '(:allow (numa)))))))
+
+(ert-deftest eglot-trx-sandbox-profile-test-environment ()
+  "Only the variables named are kept."
+  (let ((process-environment '("A=1" "B=2" "SECRET=3" "EMPTY=")))
+    (should (equal (eglot-trx-sandbox--environment
+                    '(:environment ("A" "EMPTY" "MISSING" "C=x=y")))
+                   '("A=1" "EMPTY=" "C=x=y")))
+    ;; Heirs change variables inherited, and backends have the last word.
+    (should (equal (eglot-trx-sandbox--environment
+                    '(:environment ("A" "B" "A=/tmp")) nil "B=3")
+                   '("A=/tmp" "B=3")))
+    (let ((variables '("X={home}/x" (offline "OFF=1"))))
+      (should (equal (eglot-trx-sandbox--environment
+                      `(:environment ,variables :network loopback) "/h")
+                     '("X=/h/x" "OFF=1")))
+      (should (equal (eglot-trx-sandbox--environment
+                      `(:environment ,variables :network outbound) "/h")
+                     '("X=/h/x"))))))
+
+(ert-deftest eglot-trx-sandbox-profile-test-bwrap ()
+  "The options of bubblewrap follow from the profile."
+  (let* ((homes (file-truename (make-temp-file "eglot-trx-homes" t)))
+         (eglot-trx-sandbox-home-directory homes)
+         (process-environment (cons "HOME=/h/u" process-environment)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'eglot-trx-sandbox--program)
+                   (lambda (name _) name))
+                  ((symbol-function 'executable-find) #'ignore)
+                  ((symbol-function 'eglot-trx-sandbox--disable-userns-p)
+                   #'always))
+          (cl-flet ((command (&rest profile)
+                      (string-join (car (eglot-trx-sandbox--bwrap
+                                         profile '("prog" "arg") "/p"
+                                         (plist-get profile :home)))
+                                   " ")))
+            (let ((command (command :base 'minimal
+                                    :bwrap '(:system-calls unfiltered)
+                                    :read '("/p/a/b" "/p" "/p/w")
+                                    :write '("/p/w" "/p/a"))))
+              ;; Writable wins, and directories precede their contents.
+              (should (string-search (concat "--ro-bind-try /p /p"
+                                             " --bind-try /p/a /p/a"
+                                             " --ro-bind-try /p/a/b /p/a/b"
+                                             " --bind-try /p/w /p/w --remount-ro")
+                                     command))
+              (should (string-suffix-p "--chdir /p -- prog arg" command))
+              (dolist (absent '("--share-net" "--proc" "--tmpfs" "--seccomp"))
+                (should-not (string-search absent command))))
+            (let ((command (command :base 'general :network 'outbound :tmp t)))
+              (dolist (present '("--share-net" "--proc /proc" "--tmpfs /tmp"
+                                 "/etc/resolv.conf" "--disable-userns"))
+                (should (string-search present command))))
+            (should-not (string-search
+                         "--share-net" (command :base 'general
+                                                :network 'loopback)))
+            (should-not (string-search
+                         "--disable-userns"
+                         (command :base 'general
+                                  :capabilities '(nested-sandbox))))
+            ;; The private home directory hides the real one, but not what
+            ;; the profile allows in it.
+            (should (string-search
+                     (format "--bind %s %s --bind %s /h/u --ro-bind-try /h/u/lib"
+                             "/h/p" "/h/p" "/h/p")
+                     (command :base 'general :home "/h/p" :read '("~/lib"))))
+            (should-error (command :base 'general :home "/h/p" :write '("~")))))
+      (delete-directory homes t))))
+
+(ert-deftest eglot-trx-sandbox-profile-test-seatbelt-profile ()
+  "The rules for sandbox-exec follow from the profile."
+  (let* ((dir (file-truename (make-temp-file "eglot-trx \"sandbox\"" t)))
+         (program (eglot-trx-sandbox--emacs)))
+    (unwind-protect
+        (cl-flet ((rules (&rest profile)
+                    (let ((rules (eglot-trx-sandbox--seatbelt-profile
+                                  profile program)))
+                      ;; Balanced, so that nothing escaped its string.
+                      (with-temp-buffer
+                        (insert rules)
+                        (emacs-lisp-mode)
+                        (check-parens))
+                      rules)))
+          (pcase-dolist
+              (`(,rules ,present ,absent)
+               `((,(rules :base 'minimal :read (list dir "/missing"))
+                  ("(deny default)" "(deny network*)"
+                   ,(format "(subpath %S)" dir)
+                   ,(format "(allow process-exec (literal %S))" program))
+                  ("file-write" "process-fork" "allow network" "mach-"
+                   "signal" "/missing"))
+                 (,(rules :base 'general :write (list dir)
+                          :capabilities '(subprocesses))
+                  (,(format "file-write* (subpath %S)" dir)
+                   "(allow process-exec process-fork)" "FSEvents"
+                   "same-sandbox")
+                  ("allow network" "trustd" "task-port"))
+                 ;; Readable parts of what is writable are protected.
+                 (,(rules :base 'general :write (list (file-name-directory dir))
+                          :read (list dir))
+                  (,(format "\n(deny file-write* (subpath %S))" dir)) ())
+                 ;; Nothing to write is not everything.
+                 (,(rules :base 'general :write '("/missing")) () ("file-write"))
+                 (,(rules :base 'minimal :network 'loopback)
+                  ("localhost:*") ("(remote tcp)" "trustd" "network*)\n(allow network*"))
+                 (,(rules :base 'minimal :network 'outbound)
+                  ("(remote tcp)" "trustd" "mDNSResponder")
+                  ("network-inbound" "network-bind" "(allow network*)"))
+                 (,(rules :base 'minimal :network 'full)
+                  ("(allow network*)" "trustd") ())
+                 (,(rules :base 'minimal :capabilities '(debug)
+                          :seatbelt '(:rules ("(allow x)")))
+                  ("task-port" "(allow x)") ())))
+            (dolist (string present)
+              (should (string-search string rules)))
+            (dolist (string absent)
+              (should-not (string-search string rules)))))
+      (delete-directory dir))))
+
+(ert-deftest eglot-trx-sandbox-profile-test-seatbelt-command ()
+  "Programs run by sandbox-exec have their directories."
+  (skip-unless (and (executable-find "sh") (not (eq system-type 'windows-nt))))
+  (let* ((dir (file-truename (make-temp-file "eglot-trx-test" t)))
+         (eglot-trx-sandbox-home-directory (expand-file-name "homes" dir))
+         (eglot-trx-sandbox--session-directory nil)
+         (kill-emacs-hook nil)
+         (eglot-trx-sandbox-backend 'sandbox-exec)
+         (exec-path (cons dir exec-path))
+         ;; The environment changes what "~" is.
+         (default-directory "/")
+         (fake (expand-file-name "sandbox-exec" dir)))
+    (unwind-protect
+        (eglot-trx-sandbox-profile-test--with
+            '((test :base general :capabilities (subprocesses jit) :tmp t
+                    :home "x" :environment ("PATH") :accept (hidden-files)))
+          ;; It shows its rules, and does not confine anything.
+          (with-temp-file fake
+            (insert "#!/bin/sh\necho \"$2\"; shift 2; exec \"$@\"\n"))
+          (set-file-modes fake #o755)
+          (pcase-let ((`(,command . ,process-environment)
+                       (eglot-trx-sandbox-wrap
+                        'test '("sh" "-c" "pwd; echo \"$HOME\"; echo \"$TMPDIR\"")
+                        :directory dir)))
+            (with-temp-buffer
+              (should (eql 0 (apply #'call-process (car command) nil t nil
+                                    (cdr command))))
+              (let* ((lines (split-string (buffer-string) "\n" t))
+                     (tmp (car (last lines)))
+                     (home (car (last lines 2)))
+                     (pwd (car (last lines 3))))
+                (should (equal pwd dir))
+                (should (equal home (expand-file-name "homes/x" dir)))
+                (should (file-directory-p tmp))
+                (should (= #o700 (logand #o777 (file-modes home))))
+                ;; Both can be written.
+                (should (string-search
+                         (format "(allow file-read* file-write* (subpath %S) (subpath %S))"
+                                 home (directory-file-name tmp))
+                         (buffer-string))))))
+          (should-not warnings))
+      (eglot-trx-sandbox--delete-session-directory)
+      (delete-directory dir t))))
+
+(ert-deftest eglot-trx-sandbox-profile-test-support ()
+  "What a backend cannot grant is an error; what it cannot enforce, a warning."
+  (eglot-trx-sandbox-profile-test--with
+      '((plain :base general :accept (hidden-files jit))
+        (limited :inherit plain :memory 1 :network loopback)
+        (strict :inherit limited :strict t)
+        (nested :inherit plain :capabilities (nested-sandbox))
+        (outbound :inherit plain :network outbound))
+    (cl-flet ((check (name backend)
+                (eglot-trx-sandbox--check-support
+                 name (eglot-trx-sandbox-profile name) backend)))
+      (check 'plain 'sandbox-exec)
+      (should-not warnings)
+      (check 'limited 'sandbox-exec)
+      (check 'limited 'sandbox-exec)
+      (should (= 1 (length warnings)))
+      (should (string-search ":accept (network memory)" (car warnings)))
+      (should-error (check 'strict 'sandbox-exec))
+      (should-error (check 'nested 'sandbox-exec))
+      ;; As the warning says.
+      (setq eglot-trx-sandbox-profiles '((limited :accept (network memory))))
+      (check 'strict 'sandbox-exec)
+      (should (= 1 (length warnings)))
+      ;; Without a sandbox, only strict profiles mind.
+      (setq eglot-trx-sandbox-profiles nil)
+      (check 'limited 'none)
+      (should (= 1 (length warnings)))
+      (should-error (check 'strict 'none))
+      ;; Bubblewrap.
+      (check 'outbound 'bwrap)
+      (should (string-search "network (it can accept" (car warnings)))
+      (when (eglot-trx-seccomp-architecture)
+        (setq warnings nil)
+        (check 'nested 'bwrap)
+        (should-not warnings))
+      (let ((system-configuration "s390x-ibm-linux-gnu"))
+        (check 'plain 'bwrap)
+        (should (string-search "system-calls (there are no filters"
+                               (car warnings)))))))
+
+(ert-deftest eglot-trx-sandbox-profile-test-builtin ()
+  "There are no warnings about the profiles defined here."
+  (let ((defined eglot-trx-sandbox--defined))
+    (eglot-trx-sandbox-profile-test--with defined
+      (dolist (backend '(bwrap sandbox-exec))
+        (when (or (eq backend 'sandbox-exec) (executable-find "bwrap"))
+          (dolist (name '(html-parser language-server))
+            (eglot-trx-sandbox--check-support
+             name (eglot-trx-sandbox-profile name) backend))))
+      (when (eglot-trx-seccomp-architecture)
+        (should-not warnings)))))
+
+(ert-deftest eglot-trx-sandbox-profile-test-describe ()
+  "The description says what is allowed and enforced."
+  (let ((eglot-trx-sandbox-backend 'sandbox-exec)
+        (eglot-trx-sandbox-profiles nil))
+    (save-window-excursion
+      (eglot-trx-sandbox-describe-profile 'html-parser)
+      (with-current-buffer (help-buffer)
+        (goto-char (point-min))
+        (should (re-search-forward "subprocesses +denied +ok$" nil t))
+        (should (re-search-forward "^  memory +unenforced: .*(accepted)$" nil t))
+        (kill-buffer)))))
+
+(ert-deftest eglot-trx-sandbox-profile-test-filter-file ()
+  "Files of filters are reused, and written again if deleted."
+  (let ((eglot-trx-sandbox--session-directory nil)
+        (kill-emacs-hook nil))
+    (unwind-protect
+        (let ((file (eglot-trx-sandbox--filter-file "\1\377")))
+          (should (equal file (eglot-trx-sandbox--filter-file "\1\377")))
+          (should-not (equal file (eglot-trx-sandbox--filter-file "\2")))
+          (delete-directory eglot-trx-sandbox--session-directory t)
+          (setq file (eglot-trx-sandbox--filter-file "\1\377"))
+          (should (= 2 (file-attribute-size (file-attributes file)))))
+      (eglot-trx-sandbox--delete-session-directory))
+    (should-not eglot-trx-sandbox--session-directory)))
+
+(ert-deftest eglot-trx-sandbox-profile-test-none ()
+  "Without a sandbox, commands and the environment are unchanged."
+  (let ((eglot-trx-sandbox-backend 'none))
+    (should (equal (eglot-trx-sandbox-wrap 'language-server '("a" "b"))
+                   (cons '("a" "b") process-environment)))))
+
+(defun eglot-trx-sandbox-profile-test--sh (name directory &rest tests)
+  "Return the results of the shell commands TESTS in the sandbox NAME.
+They run in DIRECTORY, which they can write.  Each is \"yes\" or \"no\"."
+  (pcase-let ((`(,command . ,process-environment)
+               (eglot-trx-sandbox-wrap
+                name (list "sh" "-c"
+                           (mapconcat
+                            (lambda (test)
+                              (format "if { %s; } >/dev/null 2>&1; then echo yes; else echo no; fi"
+                                      test))
+                            tests "\n"))
+                :write (list directory) :directory directory)))
+    (with-temp-buffer
+      (setq default-directory "/")
+      (should (eql 0 (apply #'call-process (car command) nil '(t nil) nil
+                            (cdr command))))
+      (split-string (buffer-string) "\n" t))))
+
+(ert-deftest eglot-trx-sandbox-profile-test-language-server ()
+  "Programs run as language servers can use the project, and little else."
+  (skip-unless (pcase system-type
+                 ('gnu/linux
+                  (and (executable-find "bwrap")
+                       (eql 0 (call-process "bwrap" nil nil nil "--unshare-all"
+                                            "--ro-bind" "/" "/" "true"))))
+                 ('darwin
+                  (eql 0 (call-process "sandbox-exec" nil nil nil "-p"
+                                       "(version 1)(allow default)" "true")))))
+  (let* ((project (file-truename (make-temp-file "eglot-trx-project" t)))
+         (homes (file-truename (make-temp-file "eglot-trx-homes" t)))
+         (secret (file-truename (make-temp-file "eglot-trx-secret")))
+         (eglot-trx-sandbox-home-directory homes)
+         (eglot-trx-sandbox-backend 'auto)
+         (eglot-trx-sandbox-profiles
+          '((home :inherit language-server :home "x"
+                  :capabilities (subprocesses))
+            (nested :inherit home :capabilities (nested-sandbox))))
+         (process-environment (cons "EGLOT_TRX_SECRET=x" process-environment)))
+    (unwind-protect
+        (cl-flet ((try (name &rest tests)
+                    (apply #'eglot-trx-sandbox-profile-test--sh
+                           name project tests)))
+          (should (equal (try 'home
+                              "touch a" "touch \"${TMPDIR:-/tmp}/x\""
+                              "echo x | cat" "test -z \"$EGLOT_TRX_SECRET\""
+                              "touch /usr/x"
+                              (concat "cat " (shell-quote-argument secret)))
+                         '("yes" "yes" "yes" "yes" "no" "no")))
+          (should (file-exists-p (expand-file-name "a" project)))
+          ;; Compilers find their files, by any name of theirs.
+          (dolist (cc '("/bin/cc" "/usr/bin/cc"))
+            (when (and (file-executable-p cc)
+                       (let ((default-directory project))
+                         (with-temp-file "main.c"
+                           (insert "int main(void) { return 0; }\n"))
+                         (eql 0 (call-process cc nil nil nil "main.c"))))
+              (should (equal (try 'home (concat cc " main.c -o b && ./b"))
+                             '("yes")))))
+          ;; The home directory is kept.
+          (should (equal (try 'home "touch ~/x" "test -e ~/x") '("yes" "yes")))
+          (should (equal (try 'home "test -e ~/x") '("yes")))
+          (should (file-exists-p (expand-file-name "x/x" homes)))
+          (when (eq system-type 'gnu/linux)
+            (let ((nested "bwrap --unshare-all --ro-bind / / true"))
+              (should (equal (try 'home nested) '("no")))
+              (should (equal (try 'nested nested) '("yes"))))))
+      (delete-file secret)
+      (delete-directory homes t)
+      (delete-directory project t))))
+
+(ert-deftest eglot-trx-sandbox-profile-test-resolve-paths ()
+  "Paths that depend on the program, project and environment are found."
+  (let* ((dir (file-truename (make-temp-file "eglot-trx-test" t)))
+         (process-environment (append '("DIR=/d" "UNSET") process-environment)))
+    (unwind-protect
+        (cl-flet ((resolve (path &optional command create)
+                    (eglot-trx-sandbox--resolve-paths
+                     (list path) command dir create))
+                  (file (name) (expand-file-name name dir)))
+          (should (equal (resolve 'system) '(system)))
+          (should (equal (resolve '(env "DIR" "/e")) '("/d")))
+          (should (equal (resolve '(env "UNSET" "/e")) '("/e")))
+          (should (equal (resolve '(env "UNSET" "/e" "a" "b/c")) '("/e/a" "/e/b/c")))
+          (should-not (resolve '(env "UNSET" nil "a")))
+          (should (equal (resolve '(call list)) (list dir)))
+          ;; Of the project, but not where its links lead.
+          (should (equal (resolve '(project "a/b")) (list (file "a/b"))))
+          (should-not (file-exists-p (file "a")))
+          (should (resolve '(project "a/b") nil t))
+          (should (file-directory-p (file "a/b")))
+          (make-symbolic-link "/" (file "out"))
+          (should-not (resolve '(project "out/tmp/eglot-trx-x") nil t))
+          (should-not (resolve '(project "../x")))
+          (should (equal (resolve '(option "-data") '("p" "-data" "/x")) '("/x")))
+          (should-not (resolve '(option "-data") '("p" "-data")))
+          ;; Programs, by links, with what is installed with them.
+          (make-directory (file "app/bin") t)
+          (make-directory (file "bin"))
+          (write-region "" nil (file "app/bin/prog"))
+          (set-file-modes (file "app/bin/prog") #o755)
+          (make-symbolic-link "../app/bin/prog" (file "bin/prog"))
+          (let ((exec-path (list (file "bin"))))
+            (should (equal (sort (resolve '(program "prog")))
+                           (list (file "app/") (file "app/bin/") (file "bin/"))))
+            (should-not (resolve '(program "missing")))
+            (should (member (file "a")
+                            (resolve 'program
+                                     (list "prog" (concat "--x=" (file "a"))))))
+            ;; Not the home directory, by accident.
+            (let ((process-environment
+                   (cons (concat "HOME=" (file "bin")) process-environment)))
+              (should-not (member (file "bin/")
+                                  (resolve '(program "prog"))))
+              (should-not (member dir (resolve 'program (list "prog" dir)))))))
+      (delete-directory dir t))))
+
+(ert-deftest eglot-trx-sandbox-profile-test-bwrap-mounts ()
+  "Symbolic links stay links if their targets are there."
+  (let* ((dir (file-truename (make-temp-file "eglot-trx-test" t))))
+    (unwind-protect
+        (cl-flet ((file (name) (expand-file-name name dir)))
+          (make-directory (file "usr/bin") t)
+          (make-directory (file "p"))
+          (make-symbolic-link "usr/bin" (file "bin"))
+          (make-symbolic-link "bin" (file "usr/sbin"))
+          (make-symbolic-link "../usr" (file "p/.git"))
+          (cl-flet ((mounts (read write)
+                      (mapcar (pcase-lambda (`(,to ,option ,from))
+                                (list (file-relative-name to dir) option
+                                      (file-relative-name from dir)))
+                              (eglot-trx-sandbox--bwrap-mounts
+                               (mapcar #'file read) (mapcar #'file write)))))
+            (should (equal (mounts '("usr" "bin") nil)
+                           '(("bin" "--symlink" "usr/bin")
+                             ("usr" "--ro-bind-try" "usr"))))
+            ;; The target is not there.
+            (should (equal (mounts '("bin") nil)
+                           '(("bin" "--ro-bind-try" "bin"))))
+            ;; It is in a directory that is there.
+            (should (equal (mounts '("usr" "usr/sbin") nil)
+                           '(("usr" "--ro-bind-try" "usr"))))
+            ;; Things in the link.
+            (should (equal (mounts '("usr" "bin" "bin/x") '("bin/y"))
+                           '(("bin" "--symlink" "usr/bin")
+                             ("usr" "--ro-bind-try" "usr")
+                             ("usr/bin/x" "--ro-bind-try" "bin/x")
+                             ("usr/bin/y" "--bind-try" "bin/y"))))
+            ;; What is protected in a writable directory.
+            (should (equal (mounts '("usr" "p/.git") '("p"))
+                           '(("usr" "--ro-bind-try" "usr")
+                             ("p/.git" "--ro-bind-try" "p/.git")
+                             ("p" "--bind-try" "p"))))))
+      (delete-directory dir t))))
+
+(ert-deftest eglot-trx-sandbox-profile-test-project ()
+  "Profiles say how projects can be accessed, and which home they get."
+  (let* ((dir (file-truename (make-temp-file "eglot-trx-test" t)))
+         (homes (file-truename (make-temp-file "eglot-trx-homes" t)))
+         (eglot-trx-sandbox-home-directory homes)
+         (eglot-trx-sandbox-backend 'bwrap))
+    (unwind-protect
+        (eglot-trx-sandbox-profile-test--with
+            '((no :base general)
+              (read :base general :project read :home "x")
+              (write :base general :project write :home "x"))
+          (cl-letf (((symbol-function 'eglot-trx-sandbox--program)
+                     (lambda (name _) name))
+                    ((symbol-function 'eglot-trx-sandbox--disable-userns-p)
+                     #'always))
+            (cl-flet ((command (name project &rest external)
+                        (string-join (car (eglot-trx-sandbox-wrap
+                                           name '("p") :project project
+                                           :external external))
+                                     " ")))
+              (should-not (string-search (concat "bind-try " dir)
+                                         (command 'no dir)))
+              (should (string-search (concat "--ro-bind-try " dir " ")
+                                     (command 'read dir)))
+              (should (string-search
+                       (format "--bind-try %s %s --ro-bind-try %s/.git " dir dir dir)
+                       (command 'write dir)))
+              (should (string-search (concat "--chdir " dir) (command 'no dir)))
+              ;; Other directories of the project.
+              (dolist (name '(read write))
+                (should (string-search "--ro-bind-try /ext /ext"
+                                       (command name dir "/ext/"))))
+              (should-not (string-search "/ext" (command 'no dir "/ext/")))
+              (should-error (command 'read dir "/"))
+              ;; One home for each project.
+              (command 'read temporary-file-directory)
+              (should (= 2 (length (directory-files
+                                    (expand-file-name "x" homes) nil "\\`[^.]"))))
+              ;; Neither the home directory nor what it is in.
+              (let ((process-environment (cons (concat "HOME=" dir "/a")
+                                               process-environment)))
+                (should-error (command 'read (concat dir "/a")))
+                (should-error (command 'read dir))
+                (command 'no dir)))))
+      (delete-directory dir t)
+      (delete-directory homes t))))
+
+(ert-deftest eglot-trx-sandbox-profile-test-command ()
+  "Commands can set the environment, without showing its values."
+  (skip-unless (executable-find "env"))
+  (let ((process-environment '("KEEP=1" "SECRET=hush" "CHANGE=2"))
+        (default-directory "/"))
+    (cl-letf (((symbol-function 'eglot-trx-sandbox-wrap)
+               (lambda (_ command &rest _)
+                 (cons command '("KEEP=1" "CHANGE=3" "NEW=4")))))
+      (let ((command (eglot-trx-sandbox-command 'x (list (executable-find "env")))))
+        (should-not (string-search "hush" (string-join command " ")))
+        (should-not (member "KEEP=1" command))
+        (with-temp-buffer
+          (apply #'call-process (car command) nil t nil (cdr command))
+          (let ((lines (split-string (buffer-string) "\n" t)))
+            (dolist (line '("KEEP=1" "CHANGE=3" "NEW=4"))
+              (should (member line lines)))
+            (should-not (string-search "SECRET" (buffer-string)))))))))
+
+(provide 'eglot-trx-sandbox-profile-test)
+;;; eglot-trx-sandbox-profile-test.el ends here

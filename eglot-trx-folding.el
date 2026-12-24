@@ -76,26 +76,14 @@ Each element is (VARIABLE LOCAL-P . VALUE).")
 
 ;;;; From LSP ranges to blocks
 
-(defun eglot-trx-folding--line-starts ()
-  "Return a vector of the beginnings of the lines of the buffer."
-  (save-excursion
-    (goto-char (point-min))
-    (let ((starts (list (point))))
-      (while (and (zerop (forward-line 1)) (not (eobp)))
-        (push (point) starts))
-      (vconcat (nreverse starts)))))
-
 (defun eglot-trx-folding--position (starts line &optional character)
   "Return the position of LINE and CHARACTER (in LSP units).
-STARTS is from `eglot-trx-folding--line-starts'.  Without CHARACTER,
-return the end of LINE."
-  (if (>= line (length starts))
-      (point-max)
-    (goto-char (aref starts line))
-    (if character
-        (funcall eglot-move-to-linepos-function character)
-      (end-of-line))
-    (point)))
+STARTS is from `eglot-trx-line-starts'.  Without CHARACTER, return the
+end of LINE."
+  (cond (character (eglot-trx-line-position starts line character))
+        ((>= line (length starts)) (point-max))
+        (t (goto-char (aref starts line))
+           (line-end-position))))
 
 (defun eglot-trx-folding--make-blocks (ranges)
   "Convert the LSP FoldingRange vector RANGES to a sorted list of blocks.
@@ -103,7 +91,7 @@ The positions are integers.  Ranges that hide nothing are dropped."
   (save-excursion
     (save-restriction
       (widen)
-      (let* ((starts (eglot-trx-folding--line-starts))
+      (let* ((starts (eglot-trx-line-starts))
              (blocks
               (cl-loop
                for r across ranges

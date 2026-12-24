@@ -42,9 +42,15 @@ Each element is a cons (BEG . END) of buffer positions."
                  :positions [,(eglot--pos-to-lsp-position pos)])))
          (sel (and (cl-plusp (length res)) (aref res 0)))
          chain)
-    (while sel
-      (push (eglot-range-region (plist-get sel :range)) chain)
-      (setq sel (plist-get sel :parent)))
+    (when sel
+      (save-excursion
+        (save-restriction
+          (widen)
+          (let ((starts (eglot-trx-line-starts)))
+            (while sel
+              (push (eglot-trx-range-region starts (plist-get sel :range))
+                    chain)
+              (setq sel (plist-get sel :parent)))))))
     (nreverse chain)))
 
 (defun eglot-trx-selection--next (chain beg end)

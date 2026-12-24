@@ -356,19 +356,21 @@ A list of (NAME BEG . END)."
                                  :textDocument/documentSymbol
                                  `(:textDocument
                                    ,(eglot--TextDocumentIdentifier)))))
-    (save-restriction
-      (widen)
-      (cl-loop with case-fold-search = nil
-               for s across symbols
-               for name = (plist-get s :name)
-               for range = (or (plist-get s :range)
-                               (plist-get (plist-get s :location) :range))
-               when (and (stringp name) range
-                         ;; 12 is Function: methods are no tests.
-                         (eql (plist-get s :kind) 12)
-                         (string-match-p eglot-trx-gopls--test-name-regexp
-                                         name))
-               collect (cons name (eglot-range-region range))))))
+    (save-excursion
+      (save-restriction
+        (widen)
+        (cl-loop with case-fold-search = nil
+                 with starts = (eglot-trx-line-starts)
+                 for s across symbols
+                 for name = (plist-get s :name)
+                 for range = (or (plist-get s :range)
+                                 (plist-get (plist-get s :location) :range))
+                 when (and (stringp name) range
+                           ;; 12 is Function: methods are no tests.
+                           (eql (plist-get s :kind) 12)
+                           (string-match-p eglot-trx-gopls--test-name-regexp
+                                           name))
+                 collect (cons name (eglot-trx-range-region starts range)))))))
 
 (defun eglot-trx-gopls-test-at-point (&optional choose)
   "Run the test, benchmark, fuzz test or example at point with `compile'.
@@ -495,24 +497,26 @@ the names of its :Tests and :Benchmarks."
 (defun eglot-trx-gopls--apply-links (links)
   "Show LINKS, a vector of DocumentLinks, in this buffer."
   (eglot-trx-gopls--clear-links)
-  (save-restriction
-    (widen)
-    (cl-loop
-     for link across links
-     for (beg . end) = (eglot-range-region (plist-get link :range))
-     for target = (plist-get link :target)
-     when (< beg end)
-     do (let ((ov (make-overlay beg end nil t nil)))
-          (overlay-put ov 'eglot-trx-gopls-link link)
-          (overlay-put ov 'face 'eglot-trx-gopls-link)
-          (overlay-put ov 'mouse-face 'highlight)
-          (overlay-put ov 'follow-link t)
-          (overlay-put ov 'keymap eglot-trx-gopls-link-map)
-          (overlay-put ov 'help-echo
-                       (concat (or (plist-get link :tooltip) target "link")
-                               "\nmouse-2: visit"))
-          (overlay-put ov 'evaporate t)
-          (push ov eglot-trx-gopls--link-overlays)))))
+  (save-excursion
+    (save-restriction
+      (widen)
+      (cl-loop
+       with starts = (and (cl-plusp (length links)) (eglot-trx-line-starts))
+       for link across links
+       for (beg . end) = (eglot-trx-range-region starts (plist-get link :range))
+       for target = (plist-get link :target)
+       when (< beg end)
+       do (let ((ov (make-overlay beg end nil t nil)))
+            (overlay-put ov 'eglot-trx-gopls-link link)
+            (overlay-put ov 'face 'eglot-trx-gopls-link)
+            (overlay-put ov 'mouse-face 'highlight)
+            (overlay-put ov 'follow-link t)
+            (overlay-put ov 'keymap eglot-trx-gopls-link-map)
+            (overlay-put ov 'help-echo
+                         (concat (or (plist-get link :tooltip) target "link")
+                                 "\nmouse-2: visit"))
+            (overlay-put ov 'evaporate t)
+            (push ov eglot-trx-gopls--link-overlays))))))
 
 (defun eglot-trx-gopls--request-links ()
   "Request the document links of this buffer from its server."

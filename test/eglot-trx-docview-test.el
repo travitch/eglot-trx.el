@@ -193,6 +193,46 @@
       (should (= requests eglot-trx-docview-test--requests))
       (should (string-search "doc of alpha" (eglot-trx-docview-test--text))))))
 
+(ert-deftest eglot-trx-docview-test-unsent-changes ()
+  "While Eglot holds back changes, requests wait as long as it does."
+  (eglot-trx-docview-test--with-buffer "alpha beta\n\ngamma\n"
+    (eglot-trx-docview-display)
+    (should (eglot-trx-docview-test--settle))
+    (let ((requests eglot-trx-docview-test--requests)
+          (eglot-send-changes-idle-time 0.4)
+          (start nil))
+      (cl-letf (((symbol-function 'eglot-managed-p) #'always))
+        (cl-flet ((edit (string)
+                    (insert string)
+                    (setq eglot--recent-changes '(change))
+                    (setq start (float-time))
+                    (run-hooks 'post-command-hook)))
+          (goto-char (point-min))
+          (edit "x")
+          (sleep-for 0.2)
+          (should (= requests eglot-trx-docview-test--requests))
+          ;; Neither shown as outdated.
+          (should-not (string-search "updating" (eglot-trx-docview-test--text)))
+          ;; Typing on, where there is no symbol, postpones them.
+          (goto-char (point-max))
+          (edit "\n\n")
+          (sleep-for 0.3)
+          (should (= requests eglot-trx-docview-test--requests))
+          (should (eglot-trx-docview-test--settle))
+          (should (>= (- (float-time) start) 0.4))
+          (should (= (1+ requests) eglot-trx-docview-test--requests))
+          ;; Without pending requests, that asks nothing.
+          (edit "\n")
+          (should-not (cl-some #'eglot-trx-docview--section-timer
+                               (eglot-trx-docview--view-sections
+                                eglot-trx-docview--following)))
+          ;; Once the changes are sent, moving does not wait.
+          (setq eglot--recent-changes nil
+                start (float-time))
+          (eglot-trx-docview-test--move "beta")
+          (should (eglot-trx-docview-test--settle))
+          (should (< (- (float-time) start) 0.4)))))))
+
 (ert-deftest eglot-trx-docview-test-key-reuse ()
   "A payload with the same key is not rendered again."
   (eglot-trx-docview-test--with-buffer "alpha alpha beta\n"

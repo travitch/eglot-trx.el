@@ -204,20 +204,23 @@ best left to the major mode.")
 (defun eglot-trx-clangd--show-inactive ()
   "Show `eglot-trx-clangd--inactive-regions' in the current buffer."
   (eglot-trx-clangd--remove-inactive)
-  (save-restriction
-    (widen)
-    (dolist (range eglot-trx-clangd--inactive-regions)
-      (pcase-let* ((`(,beg . ,end) (eglot-range-region range))
-                   ;; Whole lines, so the shading extends to the window
-                   ;; edge like a block.
-                   (end (save-excursion
-                          (goto-char end)
-                          (min (point-max) (1+ (line-end-position)))))
-                   (ov (make-overlay beg end nil t nil)))
-        (overlay-put ov 'face 'eglot-trx-clangd-inactive-code)
-        (overlay-put ov 'eglot-trx-clangd-inactive t)
-        (overlay-put ov 'evaporate t)
-        (push ov eglot-trx-clangd--inactive-overlays)))))
+  (when eglot-trx-clangd--inactive-regions
+    (save-excursion
+      (save-restriction
+        (widen)
+        (let ((starts (eglot-trx-line-starts)))
+          (dolist (range eglot-trx-clangd--inactive-regions)
+            (pcase-let* ((`(,beg . ,end) (eglot-trx-range-region starts range))
+                         ;; Whole lines, so the shading extends to the
+                         ;; window edge like a block.
+                         (end (progn
+                                (goto-char end)
+                                (min (point-max) (1+ (line-end-position)))))
+                         (ov (make-overlay beg end nil t nil)))
+              (overlay-put ov 'face 'eglot-trx-clangd-inactive-code)
+              (overlay-put ov 'eglot-trx-clangd-inactive t)
+              (overlay-put ov 'evaporate t)
+              (push ov eglot-trx-clangd--inactive-overlays))))))))
 
 (cl-defmethod eglot-handle-notification
   (server (_method (eql textDocument/inactiveRegions))
@@ -385,16 +388,23 @@ argument COPY, also copy the qualified name to the kill ring."
     (goto-char beg)
     (push-mark end nil t)))
 
-(defun eglot-trx-clangd--insert-ast (node source depth)
+(defun eglot-trx-clangd--insert-ast (node source depth &optional starts)
   "Insert the AST NODE at DEPTH, a plist from textDocument/ast.
 SOURCE is the buffer the node is about.  Each node is a button
-selecting its source."
+selecting its source.  STARTS is the `eglot-trx-line-starts' of
+SOURCE, found if nil."
   (let* ((range (plist-get node :range))
+         (starts (or starts
+                     (with-current-buffer source
+                       (save-restriction
+                         (widen)
+                         (eglot-trx-line-starts)))))
          (region (and range
                       (with-current-buffer source
-                        (save-restriction
-                          (widen)
-                          (eglot-range-region range))))))
+                        (save-excursion
+                          (save-restriction
+                            (widen)
+                            (eglot-trx-range-region starts range)))))))
     (insert (make-string (* 2 depth) ?\s))
     (let ((label (plist-get node :kind)))
       (if region
@@ -408,7 +418,7 @@ selecting its source."
                             'face 'shadow)
             "\n")
     (cl-loop for child across (or (plist-get node :children) [])
-             do (eglot-trx-clangd--insert-ast child source (1+ depth)))))
+             do (eglot-trx-clangd--insert-ast child source (1+ depth) starts))))
 
 (defun eglot-trx-clangd-view-ast (&optional dump)
   "Show clang's AST for the region, or the innermost node at point.

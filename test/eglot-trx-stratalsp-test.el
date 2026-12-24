@@ -88,5 +88,93 @@ sum -> area at [5:3, 7:9]
     (should (looking-at outline-regexp))
     (should (= (funcall outline-level) 4))))
 
+(defmacro eglot-trx-stratalsp-test--with-program (body-of-script &rest body)
+  "Run BODY with `program' a shell script, BODY-OF-SCRIPT, and `dump' a buffer.
+`dump' is for a dump of the current buffer, whose text is \"3:15\"."
+  (declare (indent 1) (debug t))
+  `(let ((program (make-temp-file "eglot-trx-stratalsp-test" nil ".sh"
+                                  (concat "#!/bin/sh\n" ,body-of-script)))
+         (dump (generate-new-buffer "*stratalsp test*")))
+     (set-file-modes program #o700)
+     (unwind-protect
+         (with-temp-buffer
+           (insert "3:15")
+           ,@body)
+       (when (buffer-live-p dump) (kill-buffer dump))
+       (delete-file program))))
+
+(defun eglot-trx-stratalsp-test--wait (dump)
+  "Wait until the process of the buffer DUMP has ended."
+  (with-timeout (10 (ert-fail "No dump"))
+    (while (buffer-local-value 'eglot-trx-stratalsp--process dump)
+      (accept-process-output nil 0.01))))
+
+(ert-deftest eglot-trx-stratalsp-test-start ()
+  "A dump is shown once ready; meanwhile, the buffer keeps its text."
+  (skip-unless (file-executable-p "/bin/sh"))
+  (eglot-trx-stratalsp-test--with-program
+      "sleep 0.2; echo '== symbols (2)'; echo '1:1 x'; cat \"$2\"; echo \" $1 $2\""
+    (let ((source (current-buffer)) file)
+      (with-current-buffer dump
+        (eglot-trx-stratalsp--start source program "--dump"
+                                    '((4 . 1) . "symbols"))
+        (should (process-live-p eglot-trx-stratalsp--process))
+        (should (string-prefix-p "Running " (buffer-string)))
+        (eglot-trx-stratalsp-test--wait dump)
+        (should-not mode-line-process)
+        (should (looking-at "3:15 --dump \\(.*\\)$"))
+        (setq file (match-string 1))
+        (should (button-at (point)))
+        ;; The temporary file is gone.
+        (should-not (file-exists-p file))
+        ;; Reverting keeps the text until the new one is there, and
+        ;; stays on the line.
+        (forward-line -1)
+        (revert-buffer)
+        (should (looking-at "1:1 x"))
+        (eglot-trx-stratalsp-test--wait dump)
+        (should (looking-at "1:1 x"))
+        (should-not (string-search file (buffer-string)))))))
+
+(ert-deftest eglot-trx-stratalsp-test-start-failure ()
+  "A failure is shown, but does not replace an earlier dump."
+  (skip-unless (file-executable-p "/bin/sh"))
+  (eglot-trx-stratalsp-test--with-program
+      "[ \"$1\" = good ] && exec echo fine; echo oops >&2; exit 3"
+    (let ((source (current-buffer)) (inhibit-message t))
+      (with-current-buffer dump
+        (eglot-trx-stratalsp--start source program "bad" nil)
+        (eglot-trx-stratalsp-test--wait dump)
+        (should (string-match-p "bad failed (3): oops" (buffer-string)))
+        (eglot-trx-stratalsp--start source program "good" nil)
+        (eglot-trx-stratalsp-test--wait dump)
+        (should (equal (buffer-string) "fine\n"))
+        (eglot-trx-stratalsp--start source program "bad" nil)
+        (eglot-trx-stratalsp-test--wait dump)
+        (should (equal (buffer-string) "fine\n"))))))
+
+(ert-deftest eglot-trx-stratalsp-test-start-cancel ()
+  "A new dump replaces a pending one; killing the buffer ends it."
+  (skip-unless (file-executable-p "/bin/sh"))
+  (eglot-trx-stratalsp-test--with-program
+      "[ \"$1\" = slow ] && exec sleep 30; echo \"$1\""
+    (let ((source (current-buffer)) first second)
+      (with-current-buffer dump
+        (eglot-trx-stratalsp--start source program "slow" nil)
+        (setq first eglot-trx-stratalsp--process)
+        (eglot-trx-stratalsp--start source program "quick" nil)
+        (should-not (process-live-p first))
+        (eglot-trx-stratalsp-test--wait dump)
+        (should (equal (buffer-string) "quick\n"))
+        (eglot-trx-stratalsp--start source program "slow" nil)
+        (setq second eglot-trx-stratalsp--process))
+      (kill-buffer dump)
+      (should-not (process-live-p second))
+      (accept-process-output nil 0.05)
+      (should-not (cl-some (lambda (b)
+                             (string-prefix-p " *eglot-trx stratalsp*"
+                                              (buffer-name b)))
+                           (buffer-list))))))
+
 (provide 'eglot-trx-stratalsp-test)
 ;;; eglot-trx-stratalsp-test.el ends here

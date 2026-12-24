@@ -339,6 +339,41 @@ several, let the user choose.  WHAT describes them in messages."
              `((window . ,(selected-window))
                (display-action)))))
 
+(defun eglot-trx-line-starts ()
+  "Return a vector of the beginnings of the lines of the buffer.
+The buffer must be widened.  For `eglot-trx-line-position' and
+`eglot-trx-range-region'."
+  (save-excursion
+    (goto-char (point-min))
+    (let ((starts (list (point))))
+      (while (and (zerop (forward-line 1)) (not (eobp)))
+        (push (point) starts))
+      (vconcat (nreverse starts)))))
+
+(defun eglot-trx-line-position (starts line character)
+  "Return the position of LINE and CHARACTER, in LSP units.
+STARTS is from `eglot-trx-line-starts'.  The buffer must be widened.
+This may move point."
+  (if (>= line (length starts))
+      (point-max)
+    (goto-char (aref starts line))
+    (funcall eglot-move-to-linepos-function
+             (if (wholenump character) character 0))
+    (point)))
+
+(defun eglot-trx-range-region (starts range)
+  "Return the region (BEG . END) of the LSP RANGE.
+STARTS is from `eglot-trx-line-starts'.  The buffer must be widened.
+This may move point.
+
+`eglot-range-region' does the same for one range, but counts lines
+from the beginning of the buffer each time: use this for many."
+  (cl-flet ((point-of (position)
+              (eglot-trx-line-position starts (plist-get position :line)
+                                       (plist-get position :character))))
+    (cons (point-of (plist-get range :start))
+          (point-of (plist-get range :end)))))
+
 (defun eglot-trx-server-command-p (server program &rest args)
   "Non-nil if SERVER's command line runs the executable PROGRAM.
 Useful before initialization, when the server's name is not yet

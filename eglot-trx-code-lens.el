@@ -615,9 +615,11 @@ the end of the defun on its line: see `eglot-trx-code-lens--entry-extent'."
       (save-restriction
         (widen)
         (setq eglot-trx-code-lens--lenses
-              (cl-loop for lens across lenses
-                       for (start . end) = (eglot-range-region
-                                            (plist-get lens :range))
+              (cl-loop with starts = (and (cl-plusp (length lenses))
+                                          (eglot-trx-line-starts))
+                       for lens across lenses
+                       for (start . end) = (eglot-trx-range-region
+                                            starts (plist-get lens :range))
                        for key = (and (not (plist-get lens :command)) lens)
                        for old = (and key earlier (gethash key earlier))
                        do (when old (puthash key old resolved))

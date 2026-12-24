@@ -258,7 +258,9 @@ Notes:
   command. ~eglot-trx-typescript-source-actions-on-save~ lists the actions to
   apply before saving (among ~organize-imports~, ~sort-imports~,
   ~remove-unused-imports~ and ~fix-all~), in order; their edits are applied
-  without confirmation.
+  without confirmation. Those not applied within
+  ~eglot-trx-typescript-source-actions-timeout~ (1 second, for all of them) are
+  skipped, with a message.
 - ~typescript/code-lens~ tells the server which command its lenses should run
   (=codeLensShowLocationsCommandName=, an initialization option), so restart a
   running server (=M-x eglot-reconnect=). Which declarations get lenses is set
@@ -489,7 +491,9 @@ Notes:
   runs) on the buffer's text, unsaved changes included. Their positions are
   buttons to the source, =g= runs them again, and point starts on the entry of
   point in the source: the symbol at point, or the innermost tree node starting
-  before it. Sections and subtrees can be folded with ~outline-minor-mode~. The
+  before it. Emacs does not wait for them: the buffer keeps its text until the
+  new dump is ready. Sections and subtrees can be folded with
+  ~outline-minor-mode~. The
   command line decides on the heap API by itself, whatever
   ~eglot-trx-stratalsp-heap-api~ says.
 - stratalsp is recognized by its name once started, and before that by its

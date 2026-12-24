@@ -653,22 +653,38 @@ replaced."
         (with-current-buffer buffer (buffer-chars-modified-tick)))
   (eglot-trx-docview--set-sources view (with-current-buffer buffer
                                          (eglot-trx-docview--buffer-sources)))
-  (eglot-trx-docview--schedule-all view nil))
+  (eglot-trx-docview--schedule-all view nil
+                                   (with-current-buffer buffer
+                                     (eglot-trx-docview--unsent-delay))))
 
-(defun eglot-trx-docview--schedule-all (view immediately)
+(defun eglot-trx-docview--unsent-delay ()
+  "Return the least seconds to wait before asking about this buffer.
+Requests send the server the changes Eglot holds back until Emacs is
+idle for `eglot-send-changes-idle-time', which also makes other
+extensions send theirs.  So if there are such changes, wait as long as
+Eglot does, rather than ask between keystrokes."
+  (if (and (eglot-managed-p) eglot--recent-changes)
+      eglot-send-changes-idle-time
+    0))
+
+(defun eglot-trx-docview--schedule-all (view immediately &optional least)
   "Outdate every section of VIEW and schedule its request.
-If IMMEDIATELY, request without waiting for the sources' delays."
+If IMMEDIATELY, request without waiting for the sources' delays.
+Otherwise wait for at least LEAST seconds, if non-nil."
   (eglot-trx-docview--reset-subject view)
-  (let ((now (float-time)))
+  (let* ((least (or least 0))
+         ;; What is shown is not late before the requests are due.
+         (since (+ (float-time) least)))
     (dolist (section (eglot-trx-docview--view-sections view))
       (eglot-trx-docview--abort section)
       (unless (eglot-trx-docview--section-pending section)
-        (setf (eglot-trx-docview--section-pending section) now))
+        (setf (eglot-trx-docview--section-pending section) since))
       (let ((source (eglot-trx-docview--source
                      (eglot-trx-docview--section-source section))))
         (setf (eglot-trx-docview--section-timer section)
               (run-with-timer (if immediately 0
-                                (eglot-trx-docview-source-delay source))
+                                (max least
+                                     (eglot-trx-docview-source-delay source)))
                               nil #'eglot-trx-docview--fetch view section)))))
   (eglot-trx-docview--schedule-dim view))
 
@@ -1009,12 +1025,23 @@ shown, or the buffer was edited."
   (setq eglot-trx-docview--last-buffer (current-buffer))
   (let ((view eglot-trx-docview--following))
     (when (eglot-trx-docview--shown-p view)
-      (when-let* ((location (eglot-trx-docview--location-at)))
-        (unless (and (eq (eglot-trx-docview--location-buffer view)
-                         (current-buffer))
-                     (= (eglot-trx-docview--view-marker view) location)
-                     (eql (eglot-trx-docview--view-tick view)
-                          (buffer-chars-modified-tick)))
+      (let* ((here (eq (eglot-trx-docview--location-buffer view)
+                       (current-buffer)))
+             (edited (not (eql (eglot-trx-docview--view-tick view)
+                               (buffer-chars-modified-tick))))
+             (location
+              (or (eglot-trx-docview--location-at)
+                  ;; Typing on after a symbol: postpone the requests
+                  ;; about it that were not sent yet.
+                  (and here edited
+                       (cl-some #'eglot-trx-docview--section-timer
+                                (eglot-trx-docview--view-sections view))
+                       (marker-position
+                        (eglot-trx-docview--view-marker view))))))
+        (when (and location
+                   (not (and here (not edited)
+                             (= (eglot-trx-docview--view-marker view)
+                                location))))
           (eglot-trx-docview--relocate view (current-buffer) location)))
       (when (eglot-trx-docview--posframe-view-p view)
         (if (or eglot-trx-docview-posframe-poshandler
@@ -1030,7 +1057,10 @@ shown, or the buffer was edited."
         (cancel-timer timer))
       (setf (eglot-trx-docview--view-refresh-timer view)
             (run-with-timer
-             eglot-trx-docview-pinned-refresh-delay nil
+             ;; See `eglot-trx-docview--unsent-delay'.
+             (max eglot-trx-docview-pinned-refresh-delay
+                  (if (eglot-managed-p) eglot-send-changes-idle-time 0))
+             nil
              (lambda ()
                (setf (eglot-trx-docview--view-refresh-timer view) nil)
                (when (eglot-trx-docview--live-p view)

@@ -148,6 +148,15 @@ active; the edits are applied without confirmation."
                          (const :tag "Fix all" fix-all)))
   :group 'eglot-trx-typescript)
 
+(defcustom eglot-trx-typescript-source-actions-timeout 1
+  "Seconds that the source actions before saving may take, in all.
+When they take longer, those not applied yet are skipped, with a
+message, and the buffer is saved.  If nil, wait as long as it takes.
+Used with `eglot-trx-typescript-source-actions-on-save'; the commands
+applying source actions always wait."
+  :type '(choice (number :tag "Seconds") (const :tag "No limit" nil))
+  :group 'eglot-trx-typescript)
+
 (defun eglot-trx-typescript--source-actions (name)
   "Return the source actions of kind NAME the server offers here.
 NAME is a key of `eglot-trx-typescript--source-action-kinds'."
@@ -195,12 +204,29 @@ members of interfaces."
   (eglot-trx-typescript--source-action-command 'fix-all "fix"))
 
 (defun eglot-trx-typescript--before-save ()
-  "Apply `eglot-trx-typescript-source-actions-on-save'."
-  (when (eglot-trx-active-p 'typescript/source-actions)
-    (let ((eglot-confirm-server-edits nil))
-      (dolist (name eglot-trx-typescript-source-actions-on-save)
-        (with-demoted-errors "eglot-trx-typescript: %S"
-          (eglot-trx-typescript--apply-source-action name))))))
+  "Apply `eglot-trx-typescript-source-actions-on-save'.
+Stop after `eglot-trx-typescript-source-actions-timeout' seconds."
+  (when (and eglot-trx-typescript-source-actions-on-save
+             (eglot-trx-active-p 'typescript/source-actions))
+    (let ((eglot-confirm-server-edits nil)
+          (left eglot-trx-typescript-source-actions-on-save))
+      (cl-flet ((apply-all ()
+                  (while left
+                    (with-demoted-errors "eglot-trx-typescript: %S"
+                      (eglot-trx-typescript--apply-source-action (car left)))
+                    (pop left))))
+        (if (null eglot-trx-typescript-source-actions-timeout)
+            (apply-all)
+          ;; Each action takes up to three requests, which Eglot sends
+          ;; without a timeout: limit them together.  This only
+          ;; interrupts waiting, and leaving `jsonrpc-request' that way
+          ;; drops the request, so a late reply changes nothing.
+          (with-timeout
+              (eglot-trx-typescript-source-actions-timeout
+               (message "eglot-trx: no answer within %ss; saving without %s"
+                        eglot-trx-typescript-source-actions-timeout
+                        (mapconcat #'symbol-name left ", ")))
+            (apply-all)))))))
 
 (eglot-trx-define-extension typescript/source-actions
   "Organize, sort or remove unused imports, fix all; optionally on save."
@@ -439,7 +465,11 @@ Point stays where it is, so the inserted closing tag follows it."
   (let* ((edit (plist-get res :_vs_textEdit))
          (text (plist-get edit :newText))
          (snippet (eql 2 (plist-get res :_vs_textEditFormat)))
-         (region (eglot-range-region (plist-get edit :range))))
+         (region (save-excursion
+                   (save-restriction
+                     (widen)
+                     (eglot-trx-range-region (eglot-trx-line-starts)
+                                             (plist-get edit :range))))))
     (cond ((and snippet (not (string-prefix-p "$0" text))
                 (eglot--snippet-expansion-fn))
            (funcall (eglot--snippet-expansion-fn) text

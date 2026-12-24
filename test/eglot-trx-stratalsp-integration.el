@@ -32,6 +32,14 @@
       (accept-process-output nil 0.02))
     (funcall pred)))
 
+(defun eglot-trx-stratalsp-itest--ready (buffer)
+  "Wait until the dump of BUFFER is ready; return BUFFER."
+  (should (eglot-trx-stratalsp-itest--wait
+           (lambda ()
+             (not (buffer-local-value 'eglot-trx-stratalsp--process buffer)))
+           30))
+  buffer)
+
 (defmacro eglot-trx-stratalsp-itest--with-project (dir &rest body)
   "Run BODY with DIR bound to a copy of the fixture, stratalsp managing it.
 BODY runs in the example.core.st buffer.  Afterwards shut down
@@ -105,7 +113,8 @@ servers, kill buffers in the copy and delete it."
       (goto-char (point-min))
       (search-forward "int.ge(area")
       (backward-char 2)
-      (let* ((buf (eglot-trx-stratalsp-dump))
+      (let* ((buf (eglot-trx-stratalsp-itest--ready
+                   (eglot-trx-stratalsp-dump)))
              (line (line-number-at-pos)))
         (with-current-buffer buf
           (should (derived-mode-p 'eglot-trx-stratalsp-dump-mode))
@@ -123,11 +132,13 @@ servers, kill buffers in the copy and delete it."
     (goto-char (point-max))
     (insert "\nfoo bar;\n")
     (let ((line (line-number-at-pos)))
-      (with-current-buffer (eglot-trx-stratalsp-dump)
+      (with-current-buffer (eglot-trx-stratalsp-itest--ready
+                            (eglot-trx-stratalsp-dump))
         (should (string-match-p (format "^== diagnostics (1)\n%d:1: " (1- line))
                                 (buffer-string)))
         (let ((inhibit-read-only t)) (erase-buffer))
         (revert-buffer)
+        (eglot-trx-stratalsp-itest--ready (current-buffer))
         (should (string-match-p "^== diagnostics (1)\n" (buffer-string)))))))
 
 (ert-deftest eglot-trx-stratalsp-itest-dump-trees ()
@@ -135,7 +146,8 @@ servers, kill buffers in the copy and delete it."
     (goto-char (point-min))
     (search-forward "type Key")
     (backward-char 1)
-    (with-current-buffer (eglot-trx-stratalsp-dump-trees)
+    (with-current-buffer (eglot-trx-stratalsp-itest--ready
+                          (eglot-trx-stratalsp-dump-trees))
       (should (string-match-p "op Core.command_typedecl" (buffer-string)))
       ;; The last node starting before point: the name Key, on line 3.
       (should (looking-at " *3:6 ident Key"))

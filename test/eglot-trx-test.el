@@ -2114,6 +2114,96 @@ It has no serverInfo yet, as before initialization."
   (should (eq (eglot-trx--feature-for 'typescript/code-lens)
               'eglot-trx-typescript)))
 
+(ert-deftest eglot-trx-test-range-region ()
+  "Regions computed from line starts are those Eglot computes."
+  (dolist (text '("" "\n" "one" "one\n" "a\U0001F600b\n\ncd\u00e9f\n\n" "x\n\ny"))
+    (with-temp-buffer
+      (insert text)
+      (let ((starts (eglot-trx-line-starts)))
+        (dotimes (line 6)
+          (dotimes (character 6)
+            (let ((range (list :start (list :line line :character character)
+                               :end (list :line (1+ line) :character 1))))
+              (should (equal (save-excursion
+                               (eglot-trx-range-region starts range))
+                             (eglot-range-region range))))))))))
+
+(ert-deftest eglot-trx-test-ranges-keep-point ()
+  "Showing links and inactive regions moves neither point nor narrowing."
+  (require 'eglot-trx-gopls)
+  (require 'eglot-trx-clangd)
+  (with-temp-buffer
+    (insert "one\ntwo\nthree\nfour\n")
+    (goto-char 10)
+    (narrow-to-region 9 14)
+    (cl-flet ((range (line beg end)
+                (list :start (list :line line :character beg)
+                      :end (list :line line :character end)))
+              (regions (overlays)
+                (sort (mapcar (lambda (o) (list (overlay-start o)
+                                                (overlay-end o)))
+                              overlays)))
+              (check ()
+                (should (= (point) 10))
+                (should (equal (list (point-min) (point-max)) '(9 14)))))
+      (eglot-trx-gopls--apply-links
+       (vector (list :range (range 0 1 3)) (list :range (range 3 0 2))
+               (list :range (range 1 2 2))))
+      (check)
+      (should (equal (regions eglot-trx-gopls--link-overlays)
+                     '((2 4) (15 17))))
+      (eglot-trx-gopls--apply-links [])
+      (should-not eglot-trx-gopls--link-overlays)
+      (setq eglot-trx-clangd--inactive-regions
+            (list (range 1 0 2) (range 3 0 1)))
+      (eglot-trx-clangd--show-inactive)
+      (check)
+      (should (equal (regions eglot-trx-clangd--inactive-overlays)
+                     '((5 9) (15 20))))
+      (cl-letf (((symbol-function 'eglot--current-server-or-lose) #'ignore)
+                ((symbol-function 'eglot--TextDocumentIdentifier) #'ignore)
+                ((symbol-function 'eglot--request)
+                 (lambda (&rest _)
+                   (vector (list :name "TestA" :kind 12 :range (range 2 0 5))))))
+        (should (equal (eglot-trx-gopls--test-functions) '(("TestA" 9 . 14))))
+        (check)))))
+
+(ert-deftest eglot-trx-test-selection-chain ()
+  "The ranges are found, innermost first, keeping point and narrowing."
+  (require 'eglot-trx-selection)
+  (with-temp-buffer
+    (insert "one\ntwo\nthree\n")
+    (goto-char 6)
+    (narrow-to-region 5 8)
+    (let ((response
+           [(:range (:start (:line 1 :character 0) :end (:line 1 :character 3))
+             :parent (:range (:start (:line 0 :character 1)
+                              :end (:line 2 :character 5))))]))
+      (cl-letf (((symbol-function 'eglot-current-server) #'ignore)
+                ((symbol-function 'eglot--TextDocumentIdentifier) #'ignore)
+                ((symbol-function 'eglot--request) (lambda (&rest _) response)))
+        (should (equal (eglot-trx-selection--chain 6) '((5 . 8) (2 . 14))))
+        (should (= (point) 6))
+        (should (equal (list (point-min) (point-max)) '(5 8)))
+        (setq response [])
+        (should-not (eglot-trx-selection--chain 6))))))
+
+(ert-deftest eglot-trx-test-typescript-auto-insert-point ()
+  "The closing tag goes after point, which stays, also when narrowed."
+  (require 'eglot-trx-typescript)
+  (with-temp-buffer
+    (insert "// x\n<div>\n")
+    (goto-char 11)
+    (narrow-to-region 6 11)
+    (cl-letf (((symbol-function 'eglot--snippet-expansion-fn) #'ignore))
+      (eglot-trx-typescript--auto-insert
+       '(:_vs_textEditFormat 2
+         :_vs_textEdit (:newText "$0</div>"
+                        :range (:start (:line 1 :character 5)
+                                :end (:line 1 :character 5))))))
+    (should (= (point) 11))
+    (should (equal (buffer-string) "<div></div>"))))
+
 (ert-deftest eglot-trx-test-typescript-server-p ()
   (dolist (cmd '(("tsc" "--lsp" "--stdio")
                  ("/opt/node/bin/tsc" "--lsp" "--stdio")
@@ -2355,6 +2445,29 @@ It has no serverInfo yet, as before initialization."
           (eglot-trx-typescript--before-save)
           (should-error (eglot-trx-typescript-fix-all) :type 'user-error))
         (should-not requested)))))
+
+(ert-deftest eglot-trx-test-typescript-source-actions-timeout ()
+  "Before saving, the source actions share one time limit."
+  (with-temp-buffer
+    (let ((eglot-trx--active '(typescript/source-actions))
+          (eglot-trx-typescript-source-actions-on-save
+           '(sort-imports fix-all organize-imports))
+          (eglot-trx-typescript-source-actions-timeout 0.1)
+          (applied nil) (said nil) (start (float-time)))
+      (cl-letf (((symbol-function 'eglot-trx-typescript--apply-source-action)
+                 (lambda (name)
+                   (if (eq name 'fix-all)
+                       ;; As `jsonrpc-request' waits.
+                       (while (< (- (float-time) start) 5)
+                         (accept-process-output nil 30))
+                     (push name applied))))
+                ((symbol-function 'message)
+                 (lambda (&rest args) (setq said (apply #'format args)))))
+        (eglot-trx-typescript--before-save)
+        (should (< (- (float-time) start) 3))
+        (should (equal applied '(sort-imports)))
+        (should (string-suffix-p "saving without fix-all, organize-imports"
+                                 said))))))
 
 (ert-deftest eglot-trx-test-typescript-source-actions-hook ()
   (with-temp-buffer

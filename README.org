@@ -155,7 +155,8 @@ Sections are ordered by each source's ~:order~, so the language's reference
 follows the hover and long package pages come last.
 
 The view follows point from symbol to symbol. Sections are fetched
-asynchronously once point rests, and each updates independently; until then
+asynchronously once point rests (after an edit, for at least
+~eglot-send-changes-idle-time~), and each updates independently; until then
 the previous documentation stays, dimmed if the new one is late. The ~docview~
 extension turns on ~eglot-trx-docview-mode~ in Eglot buffers; elsewhere the
 toggle works with the sources that need no server.

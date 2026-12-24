@@ -108,26 +108,40 @@ Fall back to the one on the variable `exec-path'."
       (user-error "Cannot find the %s executable"
                   eglot-trx-stratalsp--program)))
 
-(defun eglot-trx-stratalsp--run (program option source)
-  "Return the output of PROGRAM OPTION FILE, with FILE the text of SOURCE.
+(defun eglot-trx-stratalsp--run (program option source done)
+  "Run PROGRAM OPTION FILE, with FILE the text of SOURCE; return the process.
 SOURCE is a buffer; its whole text is written to a temporary file,
-so unsaved changes are included.  Signal an error if PROGRAM fails."
+so unsaved changes are included.  When the process ends, call DONE
+with it and its output, a string, also if it failed or was killed."
   (let ((file (make-temp-file "eglot-trx-stratalsp" nil ".core.st"))
-        (coding-system-for-write 'utf-8-unix)
-        (coding-system-for-read 'utf-8-unix))
-    (unwind-protect
-        (progn
-          (with-current-buffer source
-            (save-restriction
-              (widen)
-              (write-region nil nil file nil 'silent)))
-          (with-temp-buffer
-            (let ((status (call-process program nil t nil option file)))
-              (unless (eql status 0)
-                (error "%s %s failed (%s): %s" program option status
-                       (string-trim (buffer-string))))
-              (buffer-string))))
-      (delete-file file))))
+        (output (generate-new-buffer " *eglot-trx stratalsp*" t)))
+    (cl-flet ((clean-up ()
+                (ignore-errors (delete-file file))
+                (kill-buffer output)))
+      (condition-case err
+          (progn
+            (with-current-buffer source
+              (save-restriction
+                (widen)
+                (let ((coding-system-for-write 'utf-8-unix))
+                  (write-region nil nil file nil 'silent))))
+            (make-process
+             :name "eglot-trx-stratalsp"
+             :buffer output
+             :command (list program option file)
+             :coding 'utf-8-unix
+             :connection-type 'pipe
+             :noquery t
+             :sentinel
+             (lambda (process _event)
+               (unless (process-live-p process)
+                 (let ((text (if (buffer-live-p output)
+                                 (with-current-buffer output (buffer-string))
+                               "")))
+                   (clean-up)
+                   (funcall done process text))))))
+        (error (clean-up)
+               (signal (car err) (cdr err)))))))
 
 (define-button-type 'eglot-trx-stratalsp-position
   'action #'eglot-trx-stratalsp--visit-position
@@ -211,6 +225,12 @@ last line before TARGET would not do.  Stay at BEG if there is none."
 (defvar-local eglot-trx-stratalsp--dump nil
   "The (SOURCE PROGRAM OPTION) the current dump buffer shows.")
 
+(defvar-local eglot-trx-stratalsp--process nil
+  "The process whose output the current dump buffer is to show, or nil.")
+
+(defvar-local eglot-trx-stratalsp--filled nil
+  "Non-nil if the current dump buffer shows a dump, maybe an older one.")
+
 (defun eglot-trx-stratalsp--dump-outline-level ()
   "Return the outline level of the current heading of a dump."
   (if (looking-at "== ")
@@ -229,6 +249,7 @@ be folded with `outline-minor-mode'.
   (setq-local revert-buffer-function #'eglot-trx-stratalsp--revert)
   (setq-local outline-regexp "== \\| *[0-9]")
   (setq-local outline-level #'eglot-trx-stratalsp--dump-outline-level)
+  (add-hook 'kill-buffer-hook #'eglot-trx-stratalsp--cancel nil t)
   (setq truncate-lines t))
 
 (defun eglot-trx-stratalsp--section (name)
@@ -242,30 +263,99 @@ be folded with `outline-minor-mode'.
                 (match-beginning 0)
               (point-max))))))
 
-(defun eglot-trx-stratalsp--fill (source program option)
-  "Fill the current buffer with the dump OPTION of PROGRAM for SOURCE."
-  (let ((output (eglot-trx-stratalsp--run program option source))
+(defun eglot-trx-stratalsp--cancel ()
+  "Kill the process of the current dump buffer, if any."
+  (when-let* ((process eglot-trx-stratalsp--process))
+    ;; First, so that its end is ignored.
+    (setq eglot-trx-stratalsp--process nil)
+    (delete-process process)))
+
+(defun eglot-trx-stratalsp--fill (source output target)
+  "Show OUTPUT, a dump of the buffer SOURCE, in the current buffer.
+TARGET is where to go: ((LINE . COL) . SECTION), to the entry of that
+source position in SECTION (nil for the whole dump), or nil, to stay
+on the same line."
+  (let ((line (line-number-at-pos))
+        (windows (mapcar (lambda (window)
+                           (cons window
+                                 (line-number-at-pos (window-point window))))
+                         (get-buffer-window-list nil nil t)))
         (inhibit-read-only t))
     (erase-buffer)
-    (eglot-trx-stratalsp-dump-mode)
-    (setq eglot-trx-stratalsp--dump (list source program option))
     (insert output)
     (eglot-trx-stratalsp--buttonize source)
-    (goto-char (point-min))))
+    (cl-flet ((go-to (line)
+                (if target
+                    (let ((range (or (and (cdr target)
+                                          (eglot-trx-stratalsp--section
+                                           (cdr target)))
+                                     (cons (point-min) (point-max)))))
+                      (eglot-trx-stratalsp--goto-entry
+                       (car target) (car range) (cdr range)))
+                  (goto-char (point-min))
+                  (forward-line (1- line)))
+                (point)))
+      (pcase-dolist (`(,window . ,line) windows)
+        (set-window-point window (go-to line)))
+      (go-to line))))
+
+(defun eglot-trx-stratalsp--finish (process output target)
+  "Show OUTPUT, that of the ended PROCESS, in the current dump buffer.
+TARGET is as for `eglot-trx-stratalsp--fill'.  If PROCESS failed, say
+so, and keep the dump shown, if any."
+  (setq eglot-trx-stratalsp--process nil
+        mode-line-process nil)
+  (force-mode-line-update)
+  (pcase-let ((`(,source ,program ,option) eglot-trx-stratalsp--dump)
+              (status (process-exit-status process)))
+    (if (eql status 0)
+        (progn
+          (eglot-trx-stratalsp--fill source output target)
+          (setq eglot-trx-stratalsp--filled t))
+      (let ((text (format "%s %s failed (%s): %s" program option status
+                          (string-trim output)))
+            (inhibit-read-only t))
+        (unless eglot-trx-stratalsp--filled
+          (erase-buffer)
+          (insert text "\n"))
+        (message "%s" text)))))
+
+(defun eglot-trx-stratalsp--start (source program option target)
+  "Show the dump OPTION of PROGRAM for SOURCE in the current buffer.
+This does not wait: until the dump is ready, the buffer keeps its
+text.  A dump it is waiting for is abandoned.  TARGET is as for
+`eglot-trx-stratalsp--fill'."
+  (eglot-trx-stratalsp--cancel)
+  (unless (derived-mode-p 'eglot-trx-stratalsp-dump-mode)
+    (eglot-trx-stratalsp-dump-mode))
+  (setq eglot-trx-stratalsp--dump (list source program option))
+  (let ((buffer (current-buffer)))
+    (setq eglot-trx-stratalsp--process
+          (eglot-trx-stratalsp--run
+           program option source
+           (lambda (process output)
+             (when (and (buffer-live-p buffer)
+                        (eq process (buffer-local-value
+                                     'eglot-trx-stratalsp--process buffer)))
+               (with-current-buffer buffer
+                 (eglot-trx-stratalsp--finish process output target)))))))
+  (setq mode-line-process ":run")
+  (unless eglot-trx-stratalsp--filled
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (insert (format "Running %s %s...\n" program option)))))
 
 (defun eglot-trx-stratalsp--revert (&rest _)
-  "Run the dump of the current buffer again."
+  "Run the dump of the current buffer again, without waiting for it."
   (pcase-let ((`(,source ,program ,option) eglot-trx-stratalsp--dump))
     (unless (buffer-live-p source) (user-error "Source buffer is gone"))
-    (let ((line (line-number-at-pos)))
-      (eglot-trx-stratalsp--fill source program option)
-      (forward-line (1- line)))))
+    (eglot-trx-stratalsp--start source program option nil)))
 
 (defun eglot-trx-stratalsp--show-dump (option what section)
   "Show the dump OPTION of the current buffer, described as WHAT.
-Go to the entry of point in the dump: the last one, in SECTION of an
-analysis if SECTION is non-nil, describing a position at or before
-point."
+Once it is ready, go to the entry of point in the dump: the last one,
+in SECTION of an analysis if SECTION is non-nil, describing a position
+at or before point.  Return the buffer of the dump."
   (let* ((source (current-buffer))
          (program (eglot-trx-stratalsp--executable
                    (eglot--current-server-or-lose)))
@@ -275,12 +365,8 @@ point."
          (buf (get-buffer-create
                (format "*stratalsp %s: %s*" what (buffer-name source)))))
     (with-current-buffer buf
-      (eglot-trx-stratalsp--fill source program option)
-      (let ((range (or (and section (eglot-trx-stratalsp--section section))
-                       (cons (point-min) (point-max)))))
-        (eglot-trx-stratalsp--goto-entry here (car range) (cdr range))))
-    (when-let* ((win (display-buffer buf)))
-      (set-window-point win (with-current-buffer buf (point))))
+      (eglot-trx-stratalsp--start source program option (cons here section)))
+    (display-buffer buf)
     buf))
 
 (defun eglot-trx-stratalsp-dump ()

@@ -446,15 +446,14 @@ for unversioned modules."
 (defun eglot-trx-docview-go--clean (dom)
   "Remove pkgsite's widgets from DOM and mark its code as Go, in place.
 Return DOM."
-  (dolist (node (dom-search
-                 dom (lambda (n)
-                       (or (cl-some (lambda (c)
-                                      (eglot-trx-docview-go--has-class n c))
-                                    eglot-trx-docview-go--noise-classes)
-                           ;; Anchors such as that of "Example ¶".
-                           (and (eq (dom-tag n) 'a)
-                                (equal (string-trim (dom-inner-text n)) "¶"))))))
-    (dom-remove-node dom node))
+  (eglot-trx-docview-remove-nodes
+   dom
+   (lambda (n)
+     (or (cl-some (lambda (c) (eglot-trx-docview-go--has-class n c))
+                  eglot-trx-docview-go--noise-classes)
+         ;; Anchors such as that of "Example ¶".
+         (and (eq (dom-tag n) 'a)
+              (equal (string-trim (dom-inner-text n)) "¶")))))
   (dolist (pre (dom-by-tag dom 'pre))
     (unless (eglot-trx-docview-go--has-class
              pre "Documentation-exampleOutputContainer")

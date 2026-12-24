@@ -1741,19 +1741,38 @@ That is the description of the page's item in DevDocs pages."
     "tooltip")
   "Classes of rustdoc and DevDocs widgets that are noise in text.")
 
+(defun eglot-trx-docview-remove-nodes (dom predicate)
+  "Remove the elements of DOM satisfying PREDICATE, in place.
+PREDICATE is called with each element below DOM, before anything
+inside that element is removed, but not with those inside removed
+elements.  DOM itself is always kept.  Return DOM.
+
+Unlike calling `dom-remove-node' for each element, which searches DOM
+from the top every time, this traverses DOM once."
+  (let ((stack (list dom)))
+    (while stack
+      (let ((node (pop stack)))
+        (when (cdr node)
+          (setcdr (cdr node)
+                  (cl-delete-if (lambda (child)
+                                  (and (consp child)
+                                       (funcall predicate child)))
+                                (cddr node)))
+          (dolist (child (cddr node))
+            (when (consp child) (push child stack))))))
+    dom))
+
 (defun eglot-trx-docview-prune (dom)
   "Remove widgets such as \"Source\" links from DOM, in place.
 Return DOM."
-  (dolist (node (dom-search
-                 dom (lambda (n)
-                       (or (memq (dom-tag n) '(button script style))
-                           (when-let* ((class (dom-attr n 'class)))
-                             (cl-intersection
-                              (split-string class)
-                              eglot-trx-docview--prune-classes
-                              :test #'equal))))))
-    (dom-remove-node dom node))
-  dom)
+  (eglot-trx-docview-remove-nodes
+   dom
+   (lambda (n)
+     (or (memq (dom-tag n) '(button script style))
+         (when-let* ((class (dom-attr n 'class)))
+           (cl-intersection (split-string class)
+                            eglot-trx-docview--prune-classes
+                            :test #'equal))))))
 
 ;;;; The `lsp-hover' source
 

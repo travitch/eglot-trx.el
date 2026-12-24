@@ -898,6 +898,34 @@ of the vector" text)))
 
 ;;;; Parsed pages
 
+(ert-deftest eglot-trx-docview-test-prune ()
+  "Widgets are removed in place, nested or not; the root is kept."
+  (let ((dom (copy-tree '(div ((class . "src"))
+                              "a"
+                              (a ((class . "x srclink")) (b nil "no"))
+                              (script nil "no")
+                              (p nil "b" (button nil "no") (i nil "c")
+                                 (span ((class . "since"))
+                                       (span ((class . "src")) "no")))
+                              (br nil)
+                              "d"))))
+    (should (eq (eglot-trx-docview-prune dom) dom))
+    (should (equal dom '(div ((class . "src"))
+                             "a" (p nil "b" (i nil "c")) (br nil) "d")))))
+
+(ert-deftest eglot-trx-docview-test-remove-nodes-once ()
+  "The predicate sees each element once, and none in removed ones."
+  (let* ((seen nil)
+         (dom (copy-tree '(div nil
+                               (p nil (b nil "x") (i nil "y"))
+                               (a nil (u nil "z"))
+                               (a nil)
+                               (h1 nil)))))
+    (eglot-trx-docview-remove-nodes
+     dom (lambda (n) (push (dom-tag n) seen) (eq (dom-tag n) 'a)))
+    (should (equal dom '(div nil (p nil (b nil "x") (i nil "y")) (h1 nil))))
+    (should (equal (sort seen :key #'symbol-name) '(a a b h1 i p)))))
+
 (ert-deftest eglot-trx-docview-test-parse-cache ()
   "Parsed pages are cached by key until their HTML changes; copies are given."
   (let ((eglot-trx-docview--parsed nil)

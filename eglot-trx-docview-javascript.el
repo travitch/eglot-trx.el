@@ -1124,12 +1124,11 @@ compatibility tables."
 (defun eglot-trx-docview-javascript--prune (dom classes)
   "Remove the elements of DOM with one of CLASSES, then prune it.
 Return DOM."
-  (dolist (node (dom-search
-                 dom (lambda (n)
-                       (when-let* ((class (dom-attr n 'class)))
-                         (cl-intersection (split-string class) classes
-                                          :test #'equal)))))
-    (dom-remove-node dom node))
+  (eglot-trx-docview-remove-nodes
+   dom
+   (lambda (n)
+     (when-let* ((class (dom-attr n 'class)))
+       (cl-intersection (split-string class) classes :test #'equal))))
   (eglot-trx-docview-prune dom))
 
 (defun eglot-trx-docview-javascript--mdn-page-url (doc)

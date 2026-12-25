@@ -98,3 +98,6 @@ without the TypeScript and TSX tree-sitter grammars), =EGLOT_TRX_CLANGD= (the
 clangd tests need a C++ standard library too) and =EGLOT_TRX_GOPLS= (the gopls
 tests need the go command, and ~go-ts-mode~ with the Go grammar or
 ~go-mode~) and =EGLOT_TRX_STRATALSP=.
+
+Unit tests do not use the internet. Those of downloads and archives are skipped
+without ~curl~ 7.84 or later, ~openssl~ (for TLS), or ~zip~ and ~unzip~.

@@ -57,6 +57,8 @@
 (require 'eglot)
 (require 'eglot-trx)
 (require 'eglot-trx-docview)
+(require 'eglot-trx-download)
+(require 'eglot-trx-unzip)
 
 (declare-function compilation-start "compile")
 
@@ -94,12 +96,17 @@ page path, such as \"org/example/Thing.html\", is appended."
 
 (defcustom eglot-trx-docview-java-repository-url "https://repo1.maven.org/maven2/"
   "Maven repository from which -javadoc.jar files are downloaded.
-Used by `eglot-trx-docview-java-download-javadoc' without Maven."
+Used by `eglot-trx-docview-java-download-javadoc' without Maven.  Unless it
+is one of the Internet that uses HTTPS, on the usual port, its host must be
+in `eglot-trx-download-local-hosts'."
   :type 'string
   :group 'eglot-trx-docview)
 
 (defcustom eglot-trx-docview-java-unzip-program "unzip"
-  "Program that extracts pages from -javadoc.jar files, like unzip."
+  "Program that extracts pages from -javadoc.jar files, like unzip.
+It runs in a sandbox, by the profile `unzip', where it sees the system's
+libraries but no other programs.  If it is a script that runs others, add
+what it needs to the profile, in `eglot-trx-sandbox-profiles'."
   :type 'string
   :group 'eglot-trx-docview)
 
@@ -492,70 +499,28 @@ ENTRY); jar entries are not checked."
 
 (defun eglot-trx-docview-java--jar-entry (jar entry done)
   "Extract ENTRY of the JAR file asynchronously, then call DONE.
-DONE gets the contents of the entry, a string, or nil if the jar does
-not have it.  Entries below a module directory, \"MODULE/ENTRY\", are
-found too.  Return a function that cancels the extraction; DONE is
-never called before this returns."
-  (let ((proc nil) (cancelled nil))
-    (cl-labels
-        ((run (patterns)
-           (if (null patterns)
-               (funcall done nil)
-             (let ((buffer (generate-new-buffer " *eglot-trx unzip*" t))
-                   (errors (generate-new-buffer " *eglot-trx unzip errors*" t)))
-               (with-current-buffer buffer (set-buffer-multibyte nil))
-               (setq proc
-                     (make-process
-                      :name "eglot-trx-unzip"
-                      :buffer buffer
-                      :command (list eglot-trx-docview-java-unzip-program
-                                     "-p" jar (car patterns))
-                      :coding 'binary
-                      :connection-type 'pipe
-                      :noquery t
-                      :stderr errors
-                      :sentinel
-                      (lambda (p _event)
-                        (unless (process-live-p p)
-                          (let ((html
-                                 (and (not cancelled)
-                                      (eql 0 (process-exit-status p))
-                                      (buffer-live-p buffer)
-                                      (with-current-buffer buffer
-                                        (when (> (buffer-size) 0)
-                                          (decode-coding-region
-                                           (point-min) (point-max) 'utf-8)
-                                          (set-buffer-multibyte t)
-                                          (buffer-string))))))
-                            (eglot-trx-docview-java--kill-process-buffers
-                             buffer errors)
-                            (unless cancelled
-                              (if html
-                                  (funcall done html)
-                                (run (cdr patterns)))))))))))))
-      (run (list entry (concat "*/" entry)))
-      (lambda ()
-        (setq cancelled t)
-        (when (process-live-p proc)
-          (delete-process proc))))))
-
-(defun eglot-trx-docview-java--kill-process-buffers (&rest buffers)
-  "Kill BUFFERS, and the processes of those that have one."
-  (dolist (buffer buffers)
-    (when (buffer-live-p buffer)
-      (when-let* ((p (get-buffer-process buffer)))
-        (delete-process p))
-      (kill-buffer buffer))))
+DONE gets STATUS and DATA: `ok' and the contents of the entry, a string,
+or nil if the jar does not have it; or `error' and a message.  Entries
+below a module directory, \"MODULE/ENTRY\", are found too.  Return a
+function that cancels the extraction; DONE is never called before this
+returns."
+  (eglot-trx-unzip eglot-trx-docview-java-unzip-program jar
+                   (list entry (concat "*/" entry))
+                   (lambda (status data)
+                     (funcall done status
+                              (if (and data (eq status 'ok))
+                                  (decode-coding-string data 'utf-8)
+                                data)))))
 
 (defun eglot-trx-docview-java--read-place (place done)
-  "Read the HTML at the local PLACE, then call DONE with it, or nil.
-A file is read at once, calling DONE before returning nil; a jar entry
-is extracted asynchronously, and the value is a function that cancels
-that."
+  "Read the HTML at the local PLACE, then call DONE with STATUS and DATA.
+They are as for `eglot-trx-docview-java--jar-entry'.  A file is read at
+once, calling DONE before returning nil; a jar entry is extracted
+asynchronously, and the value is a function that cancels that."
   (pcase place
-    (`(file ,file) (funcall done (with-temp-buffer
-                                   (insert-file-contents file)
-                                   (buffer-string)))
+    (`(file ,file) (funcall done 'ok (with-temp-buffer
+                                       (insert-file-contents file)
+                                       (buffer-string)))
                    nil)
     (`(jar ,jar ,entry) (eglot-trx-docview-java--jar-entry jar entry done))))
 
@@ -707,15 +672,18 @@ for `eglot-trx-docview-parse-html'."
   "Find the Javadoc of SUBJECT's :javadoc, then call DONE.
 The local places are tried in order, jars asynchronously; if none has
 the page, the web page is fetched.  What the local places have is
-cached.  Return a function that cancels the request, or nil."
+cached.  If a local place could not be read, that is reported, unless
+another has the page.  Return a function that cancels the request, or nil."
   (let* ((javadoc (plist-get subject :javadoc))
          (web (and javadoc (eglot-trx-docview-java-web-url javadoc)))
          (places nil) (key nil) (hit nil)
-         (cancel nil) (dead nil))
+         (cancel nil) (dead nil) (failure nil))
     (cl-labels
         ((finish (status payload)
            (unless dead
              (setq dead t)
+             (when (and failure (not (and (eq status 'ok) payload)))
+               (setq status 'error payload failure))
              (funcall done status payload)))
          (from-web ()
            (if (not web)
@@ -754,16 +722,24 @@ cached.  Return a function that cancels the request, or nil."
              (condition-case err
                  (if (null rest)
                      (progn
-                       (when places
+                       ;; What failed may work next time.
+                       (when (and places (not failure))
                          (eglot-trx-docview-java--cache-put key 'none))
                        (from-web))
                    (pcase-let* ((`(,where . ,place) (car rest))
-                                (c (eglot-trx-docview-java--read-place
-                                    place
-                                    (lambda (html)
-                                      (if html
-                                          (found html where place)
-                                        (try (cdr rest)))))))
+                                (c (condition-case err
+                                       (eglot-trx-docview-java--read-place
+                                        place
+                                        (lambda (status data)
+                                          (when (eq status 'error)
+                                            (setq failure data data nil))
+                                          (if data
+                                              (found data where place)
+                                            (try (cdr rest)))))
+                                     (error (setq failure
+                                                  (error-message-string err))
+                                            (try (cdr rest))
+                                            nil))))
                      ;; A file is read at once, and the next place may
                      ;; have been tried already.
                      (when c (setq cancel c))))
@@ -805,6 +781,9 @@ cached.  Return a function that cancels the request, or nil."
 
 ;;;; Downloading -javadoc.jar files
 
+(defconst eglot-trx-docview-java--max-jar (* 256 1024 1024)
+  "The size in bytes of the largest -javadoc.jar downloaded.")
+
 (defun eglot-trx-docview-java--at-point ()
   "Return the :javadoc plist of the symbol at point, asking the server."
   (let* ((server (or (eglot-current-server)
@@ -826,20 +805,24 @@ cached.  Return a function that cancels the request, or nil."
 (defun eglot-trx-docview-java--download (url file)
   "Download URL to FILE asynchronously."
   (make-directory (file-name-directory file) t)
-  (url-retrieve
+  (eglot-trx-download
    url
-   (lambda (status)
-     (let ((code (bound-and-true-p url-http-response-status)))
-       (if (or (plist-get status :error) (not (eql code 200)))
-           (message "Could not download %s: %s" url
-                    (or code (cadr (plist-get status :error))))
-         (goto-char (point-min))
-         (when (re-search-forward "\r?\n\r?\n" nil t)
-           (let ((coding-system-for-write 'binary))
-             (write-region (point) (point-max) file nil 'silent))
-           (message "Downloaded %s" (abbreviate-file-name file)))))
-     (kill-buffer (current-buffer)))
-   nil t))
+   (lambda (status data)
+     (if (not (eq status 'ok))
+         (message "Could not download %s: %s" url data)
+       ;; FILE must not be there before it is complete.
+       (let ((temporary (make-temp-file (concat file ".")))
+             (coding-system-for-write 'binary))
+         (unwind-protect
+             (progn
+               (write-region data nil temporary nil 'silent)
+               (set-file-modes temporary (default-file-modes))
+               (rename-file temporary file t)
+               (setq temporary nil))
+           (when temporary (delete-file temporary))))
+       (message "Downloaded %s" (abbreviate-file-name file))))
+   :max-size eglot-trx-docview-java--max-jar
+   :timeout 600))
 
 (defun eglot-trx-docview-java-download-javadoc (&optional all)
   "Download the -javadoc.jar of the dependency documenting the symbol at point.

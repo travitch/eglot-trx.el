@@ -83,7 +83,8 @@ In BODY, `warnings' are those shown, last first."
                       (`(deny-except . ,items) (memq group items)))))))
     (dolist (group '(processes signals sockets writable-code debug namespaces
                                mount kernel timers))
-      (should-not (allowed group :base 'minimal)))
+      (should-not (allowed group :base 'minimal))
+      (should-not (allowed group :base 'minimal :network 'relay)))
     (dolist (group '(processes writable-code debug namespaces mount kernel))
       (should-not (allowed group :base 'general)))
     (dolist (group '(signals sockets timers))
@@ -97,6 +98,7 @@ In BODY, `warnings' are those shown, last first."
         (should-not (allowed 'kernel :base base
                              :capabilities (list capability))))
       (should (allowed 'sockets :base base :network 'loopback))
+      (should (allowed 'unix-client :base base :network 'relay))
       (should (allowed 'numa :base base :bwrap '(:allow (numa)))))))
 
 (ert-deftest eglot-trx-sandbox-profile-test-environment ()
@@ -112,6 +114,9 @@ In BODY, `warnings' are those shown, last first."
     (let ((variables '("X={home}/x" (offline "OFF=1"))))
       (should (equal (eglot-trx-sandbox--environment
                       `(:environment ,variables :network loopback) "/h")
+                     '("X=/h/x" "OFF=1")))
+      (should (equal (eglot-trx-sandbox--environment
+                      `(:environment ,variables :network relay) "/h")
                      '("X=/h/x" "OFF=1")))
       (should (equal (eglot-trx-sandbox--environment
                       `(:environment ,variables :network outbound) "/h")
@@ -214,6 +219,11 @@ In BODY, `warnings' are those shown, last first."
                  (,(rules :base 'minimal :network 'outbound)
                   ("(remote tcp)" "trustd" "mDNSResponder")
                   ("network-inbound" "network-bind" "(allow network*)"))
+                 (,(rules :base 'minimal :network 'relay :socket (concat dir "/s"))
+                  (,(format "(deny network*)\n(allow network-outbound (literal %S))\n"
+                            (concat dir "/s")))
+                  ("(remote" "localhost" "mach-" "mDNSResponder" "(allow network*"))
+                 (,(rules :base 'minimal :network 'relay) () ("allow network"))
                  (,(rules :base 'minimal :network 'full)
                   ("(allow network*)" "trustd") ())
                  (,(rules :base 'minimal :capabilities '(debug)
@@ -474,6 +484,31 @@ In BODY, `warnings' are those shown, last first."
           (should (= 2 (file-attribute-size (file-attributes file)))))
       (eglot-trx-sandbox--delete-session-directory))
     (should-not eglot-trx-sandbox--session-directory)))
+
+(ert-deftest eglot-trx-sandbox-profile-test-relay ()
+  "Profiles with a relay need its socket, and see no other network."
+  (eglot-trx-sandbox-profile-test--with
+      '((relay :base minimal :network relay) (none :base minimal))
+    (cl-letf (((symbol-function 'eglot-trx-sandbox--program)
+               (lambda (name _) name))
+              ((symbol-function 'executable-find) #'ignore)
+              ((symbol-function 'eglot-trx-sandbox--disable-userns-p) #'always))
+      (dolist (backend '(bwrap none))
+        (let ((eglot-trx-sandbox-backend backend))
+          (unless (eq backend 'none)
+            (should-error (eglot-trx-sandbox-wrap 'relay '("p"))))
+          (should-error (eglot-trx-sandbox-wrap 'none '("p") :socket "/s"))
+          (should (eglot-trx-sandbox-wrap 'relay '("p") :socket "/s"))))
+      (let* ((eglot-trx-sandbox-backend 'bwrap)
+             (command (string-join (car (eglot-trx-sandbox-wrap
+                                         'relay '("p") :socket "/s/s"))
+                                   " ")))
+        (should (string-search "--ro-bind-try /s/s /s/s" command))
+        (should (string-search "/etc/ssl" command))
+        (should-not (string-search "--share-net" command))
+        (should-not (string-search "/etc/resolv.conf" command))))
+    (when (eglot-trx-seccomp-architecture)
+      (should-not warnings))))
 
 (ert-deftest eglot-trx-sandbox-profile-test-none ()
   "Without a sandbox, commands and the environment are unchanged."

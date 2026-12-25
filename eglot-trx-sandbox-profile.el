@@ -140,7 +140,10 @@ servers debug processes and read a directory:
   `eglot-trx-sandbox-capabilities'.
 :network ACCESS -- nil for none; `loopback' to connect to itself through
   a loopback interface; `outbound' to connect to anything, this machine
-  included, but not accept connections; `full' for all.
+  included, but not accept connections; `full' for all; `relay' for none
+  but a connection to one Unix socket, given by :socket when the program
+  is run.  Who listens there decides what can be reached through it:
+  see eglot-trx-download.el.
 :project ACCESS -- `read' or `write', the access to the project that the
   program is run for, or nil for none.  With `write', the version
   control data in .git can still only be read, and so can directories
@@ -223,7 +226,7 @@ ALLOWED are the properties there can be, by default those of profiles."
                        name key (plist-get profile key)))))
     (check :base (memq (plist-get profile :base) '(minimal general)))
     (check :network (memq (plist-get profile :network)
-                          '(nil loopback outbound full)))
+                          '(nil loopback outbound full relay)))
     (check :project (memq (plist-get profile :project) '(nil read write)))
     (check :capabilities (cl-every (lambda (capability)
                                      (assq capability
@@ -379,10 +382,15 @@ These are the parts of its installation, which may be anywhere, and
     "/Library/Preferences/com.apple.security.plist")
   "What programs read to use the network: names and certificates.")
 
+(defconst eglot-trx-sandbox--certificate-paths
+  '("/etc/ssl" "/etc/pki" "/etc/ca-certificates" "/etc/crypto-policies")
+  "What programs read to use TLS through a relay, which finds the names.")
+
 (defun eglot-trx-sandbox--network-paths (profile)
   "Return the files that PROFILE, a plist, needs to use the network."
-  (and (memq (plist-get profile :network) '(outbound full))
-       eglot-trx-sandbox--network-paths))
+  (pcase (plist-get profile :network)
+    ((or 'outbound 'full) eglot-trx-sandbox--network-paths)
+    ('relay eglot-trx-sandbox--certificate-paths)))
 
 (defun eglot-trx-sandbox--holds-home-p (path)
   "Return non-nil if PATH is the home directory, or holds it."
@@ -576,7 +584,10 @@ The properties are those of :bwrap in profiles.")
 They are a plist like :bwrap in profiles."
   (let ((properties (alist-get :bwrap eglot-trx-sandbox--nested))
         (needed (append
-                 (and (plist-get profile :network) '(sockets))
+                 (pcase (plist-get profile :network)
+                   ('nil nil)
+                   ('relay '(unix-client))
+                   (_ '(sockets)))
                  (cl-loop for capability in (plist-get profile :capabilities)
                           append (alist-get
                                   capability
@@ -766,8 +777,9 @@ value is that of `eglot-trx-sandbox-wrap'."
                      (alist-get name eglot-trx-sandbox--seatbelt-services)
                      " ")))
 
-(defun eglot-trx-sandbox--seatbelt-network (access)
-  "Return the rules, a list, for ACCESS to the network."
+(defun eglot-trx-sandbox--seatbelt-network (access &optional socket)
+  "Return the rules, a list, for ACCESS to the network.
+SOCKET is the file name of the socket for the access `relay'."
   (cons
    "(deny network*)"
    (append
@@ -776,7 +788,12 @@ value is that of `eglot-trx-sandbox-wrap'."
        '("(allow network-bind network-inbound (local ip \"localhost:*\"))"
          "(allow network-outbound (remote ip \"localhost:*\"))"))
       ('outbound '("(allow network-outbound (remote tcp) (remote udp))"))
-      ('full '("(allow network*)")))
+      ('full '("(allow network*)"))
+      ('relay (and socket
+                   ;; Rules apply to names without symbolic links.
+                   (list (format "(allow network-outbound (literal %S))"
+                                 (substring-no-properties
+                                  (file-truename socket)))))))
     (when (memq access '(outbound full))
       `("(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))"
         "(allow system-socket (require-all (socket-domain AF_SYSTEM) (socket-protocol 2)))"
@@ -817,7 +834,8 @@ PROFILE is a plist."
      `("(version 1)" "(deny default)"
        ;; What any program needs to start.
        "(import \"system.sb\")"
-       ,@(eglot-trx-sandbox--seatbelt-network (plist-get profile :network))
+       ,@(eglot-trx-sandbox--seatbelt-network (plist-get profile :network)
+                                              (plist-get profile :socket))
        "(allow sysctl-read)"
        ;; Names and attributes, but not contents: finding the name of a
        ;; file without symbolic links needs this.
@@ -1169,7 +1187,8 @@ and PROFILE is strict; otherwise warn about the latter, once."
 ;;;; Running programs
 
 (cl-defun eglot-trx-sandbox-wrap (name command
-                                          &key read write project external directory)
+                                          &key read write project external directory
+                                          socket)
   "Return how to run COMMAND, a list of strings, in a sandbox.
 NAME is that of a sandbox profile.  The value is
 \(COMMAND . ENVIRONMENT): the command to run instead, and the value that
@@ -1182,7 +1201,8 @@ profile says how it can be accessed.  EXTERNAL are more directories that
 belong to it, only to be read, if the profile gives access to it.  READ
 and WRITE are more paths to read, or to read and write.  DIRECTORY is
 where COMMAND runs, by default PROJECT; without a sandbox it runs in
-`default-directory'.
+`default-directory'.  SOCKET is the file name of the Unix socket that a
+profile with the :network `relay' needs.
 
 Signal an error if there is no sandbox and `eglot-trx-sandbox-backend'
 does not allow that, or if the sandbox cannot do what the profile needs."
@@ -1199,6 +1219,12 @@ does not allow that, or if the sandbox cannot do what the profile needs."
          (access (plist-get profile :project)))
     (unless (memq backend '(bwrap sandbox-exec none))
       (error "Unknown `eglot-trx-sandbox-backend': %S" backend))
+    (if (eq 'relay (plist-get profile :network))
+        ;; Where there is no sandbox, there may be no Unix sockets either.
+        (unless (or socket (eq backend 'none))
+          (error "Sandbox profile `%s' needs a socket to connect to" name))
+      (when socket
+        (error "Sandbox profile `%s' does not use a socket" name)))
     (eglot-trx-sandbox--check-support name profile backend)
     (if (eq backend 'none)
         ;; Windows programs do not run without some of the environment.
@@ -1226,6 +1252,12 @@ does not allow that, or if the sandbox cannot do what the profile needs."
                                   (and access (mapcar #'file-truename external)))))
                :write (apply #'resolve :write t
                              (and (eq access 'write) projects)))))
+      (when socket
+        ;; To see it, for bubblewrap; its rule is that of the network, for
+        ;; sandbox-exec.
+        (setq profile (plist-put profile :read
+                                 (cons socket (plist-get profile :read)))
+              profile (plist-put profile :socket socket)))
       (funcall (if (eq backend 'bwrap)
                    #'eglot-trx-sandbox--bwrap
                  #'eglot-trx-sandbox--seatbelt)

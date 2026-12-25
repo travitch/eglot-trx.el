@@ -28,6 +28,14 @@
                      (process-command (jsonrpc--process server)))
               (message "Not in a sandbox: %S" server)
               (kill-emacs 99))))
+(advice-add 'make-process :before
+            (lambda (&rest args)
+              (when (and (member (plist-get args :name)
+                                 '("eglot-trx-go-doc" "eglot-trx-stratalsp"))
+                         (not (eglot-trx--command-sandbox
+                               (plist-get args :command))))
+                (message "Not in a sandbox: %S" args)
+                (kill-emacs 99))))
 (eglot-trx-sandbox-mode 1)
 
 (provide 'eglot-trx-sandbox-on)

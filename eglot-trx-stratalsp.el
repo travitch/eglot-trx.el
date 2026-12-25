@@ -95,6 +95,9 @@ own in the server's :initializationOptions wins."
 
 ;;;; stratalsp/debug
 
+(declare-function eglot-trx-sandbox-server-profile "eglot-trx-sandbox-eglot")
+(declare-function eglot-trx-sandbox-tool-command "eglot-trx-sandbox-eglot")
+
 (defun eglot-trx-stratalsp--executable (server)
   "Return the stratalsp executable SERVER runs.
 Fall back to the one on the variable `exec-path'."
@@ -127,7 +130,13 @@ with it and its output, a string, also if it failed or was killed."
             (make-process
              :name "eglot-trx-stratalsp"
              :buffer output
-             :command (list program option file)
+             :command
+             (let ((command (list program option file)))
+               ;; Unless the server is not to be in a sandbox, either.
+               (if (and (bound-and-true-p eglot-trx-sandbox-mode)
+                        (eglot-trx-sandbox-server-profile command))
+                   (eglot-trx-sandbox-tool-command 'stratalsp-dump command)
+                 command))
              :coding 'utf-8-unix
              :connection-type 'pipe
              :noquery t

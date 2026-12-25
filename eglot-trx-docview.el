@@ -54,10 +54,10 @@
 (require 'subr-x)
 (require 'dom)
 (require 'shr)
-(require 'url)
-(require 'url-http)
+(require 'url-util)
 (require 'eglot)
 (require 'eglot-trx)
+(require 'eglot-trx-download)
 (require 'eglot-trx-cache)
 (require 'eglot-trx-sandbox)
 
@@ -1422,31 +1422,19 @@ callback.  Requests for a URL being fetched wait for that fetch.")
   (when-let* ((i (string-search "#" url)))
     (url-unhex-string (substring url (1+ i)))))
 
-(defun eglot-trx-docview--http-result (status)
-  "Return (ok . BODY) or (error . MESSAGE) for the current url buffer.
-STATUS is as passed to `url-retrieve' callbacks."
-  (let ((code (bound-and-true-p url-http-response-status)))
-    (cond
-     ((plist-get status :error)
-      (cons 'error (format "%s" (or (and code (format "HTTP %s" code))
-                                    (cadr (plist-get status :error))))))
-     ((not (eql code 200)) (cons 'error (format "HTTP %s" code)))
-     (t
-      (goto-char (point-min))
-      (if (not (re-search-forward "\r?\n\r?\n" nil t))
-          (cons 'error "malformed response")
-        (cons 'ok (decode-coding-string
-                   (buffer-substring-no-properties (point) (point-max))
-                   'utf-8)))))))
-
 (defun eglot-trx-docview--finish (url status data)
-  "Record the result STATUS and DATA of fetching URL; tell its waiters."
+  "Record the result STATUS and DATA of fetching URL; tell its waiters.
+They are as `eglot-trx-download' gives them.  What was refused was not for
+the server's sake, and is not recorded: the user may do something about it."
   (when-let* ((entry (gethash url eglot-trx-docview--inflight)))
     (remhash url eglot-trx-docview--inflight)
-    (eglot-trx-cache-put (eglot-trx-docview--cache-store) url (cons status data)
-                         (if (eq status 'ok)
-                             eglot-trx-docview-cache-ttl
-                           eglot-trx-docview-failure-ttl))
+    (if (eq status 'refused)
+        (setq status 'error)
+      (eglot-trx-cache-put (eglot-trx-docview--cache-store) url
+                           (cons status data)
+                           (if (eq status 'ok)
+                               eglot-trx-docview-cache-ttl
+                             eglot-trx-docview-failure-ttl)))
     (dolist (waiter (reverse (cdr entry)))
       (with-demoted-errors "eglot-trx-docview: %S"
         (funcall (car waiter) status data)))))
@@ -1454,30 +1442,11 @@ STATUS is as passed to `url-retrieve' callbacks."
 (defun eglot-trx-docview--retrieve (url)
   "Start fetching URL, to end with `eglot-trx-docview--finish'.
 Return a function that aborts the fetch."
-  (let* ((alive t)
-         (buffer
-          (condition-case err
-              (url-retrieve
-               url
-               (lambda (status)
-                 (let ((result (eglot-trx-docview--http-result status)))
-                   (kill-buffer (current-buffer))
-                   (when alive
-                     (setq alive nil)
-                     (eglot-trx-docview--finish url (car result)
-                                                (cdr result)))))
-               nil t t)
-            (error (setq alive nil)
-                   (eglot-trx-docview--finish url 'error
-                                              (error-message-string err))
-                   nil))))
-    (lambda ()
-      (when alive
-        (setq alive nil)
-        (when (buffer-live-p buffer)
-          (when-let* ((proc (get-buffer-process buffer)))
-            (delete-process proc))
-          (kill-buffer buffer))))))
+  (eglot-trx-download
+   url
+   (lambda (status data)
+     (eglot-trx-docview--finish
+      url status (if (eq status 'ok) (decode-coding-string data 'utf-8) data)))))
 
 (defun eglot-trx-docview--unwait (url waiter)
   "Stop WAITER from waiting for URL; abort the fetch if none waits."

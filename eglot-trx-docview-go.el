@@ -67,7 +67,9 @@
 
 (defcustom eglot-trx-docview-go-pkgsite-url "https://pkg.go.dev"
   "Base URL of the pkgsite the `pkg-go-dev' source reads.
-Another instance of pkgsite, such as a company's own, works too."
+Another instance of pkgsite, such as a company's own, works too.  If it
+is on this machine or a private network, uses HTTP, or a port other than
+443, its host must be in `eglot-trx-download-local-hosts'."
   :type 'string
   :group 'eglot-trx-docview)
 
@@ -284,42 +286,85 @@ works in modules that require it."
        (list "--" package)
        (and symbol (list symbol))))))
 
+(declare-function eglot-trx-sandbox-tool-command "eglot-trx-sandbox-eglot")
+
+(defun eglot-trx-docview-go--doc-failure (errors)
+  "Return a message if ERRORS says that \"go doc\" could not do its work.
+ERRORS is its error output.  Return nil if it just found nothing."
+  (cond
+   ((string-match "^\\(?:bwrap\\|sandbox-exec\\|prlimit\\|env\\|sh\\): .*" errors)
+    (format "The sandbox of go doc failed: %s" (match-string 0 errors)))
+   ;; Set in the sandbox, which has no network.
+   ((string-search "GOPROXY=off" errors)
+    "A module is not downloaded: run \"go mod download\"")))
+
 (defun eglot-trx-docview-go--doc-request (subject done)
-  "Run \"go doc\" for SUBJECT, then call DONE with its output."
+  "Run \"go doc\" for SUBJECT, then call DONE with its output.
+With `eglot-trx-sandbox-mode', it runs in a sandbox."
   (if-let* ((args (eglot-trx-docview-go-doc-args subject))
             (program (executable-find eglot-trx-docview-go-program)))
-      (let* ((mode major-mode)
-             (buffer (generate-new-buffer " *eglot-trx go doc*" t))
-             (errors (generate-new-buffer " *eglot-trx go doc errors*" t))
-             (proc
+      (condition-case err
+          (eglot-trx-docview-go--run-doc
+           (let ((command (cons program (cons "doc" args))))
+             (if (bound-and-true-p eglot-trx-sandbox-mode)
+                 (eglot-trx-sandbox-tool-command 'go-doc command)
+               command))
+           args done)
+        (error (funcall done 'error (error-message-string err))
+               nil))
+    (funcall done 'ok nil)
+    nil))
+
+(defun eglot-trx-docview-go--run-doc (command args done)
+  "Run COMMAND, \"go doc\" with ARGS, then call DONE with its output.
+Return a function that cancels this."
+  (let* ((mode major-mode)
+         (buffer (generate-new-buffer " *eglot-trx go doc*" t))
+         (errors (generate-new-buffer " *eglot-trx go doc errors*" t))
+         (clean-up (lambda ()
+                     (kill-buffer buffer)
+                     (when-let* ((p (get-buffer-process errors)))
+                       (delete-process p))
+                     (kill-buffer errors)))
+         (proc
+          (condition-case err
               (make-process
                :name "eglot-trx-go-doc"
                :buffer buffer
-               :command (cons program (cons "doc" args))
+               :command command
                :connection-type 'pipe
                :noquery t
                :stderr errors
                :sentinel
                (lambda (proc _event)
                  (unless (process-live-p proc)
-                   (let ((output (with-current-buffer buffer (buffer-string)))
-                         (ok (eql 0 (process-exit-status proc))))
-                     (kill-buffer buffer)
-                     (when-let* ((p (get-buffer-process errors)))
-                       (delete-process p))
-                     (kill-buffer errors)
-                     (unless (process-get proc 'cancelled)
-                       ;; Failing means "no such symbol" or a package
-                       ;; outside the build: nothing to show.
-                       (funcall done 'ok
-                                (and ok (not (string-blank-p output))
-                                     (list :text output :mode mode
-                                           :args args))))))))))
-        (lambda ()
-          (process-put proc 'cancelled t)
-          (when (process-live-p proc) (delete-process proc))))
-    (funcall done 'ok nil)
-    nil))
+                   (let* ((output (with-current-buffer buffer (buffer-string)))
+                          (ok (eql 0 (process-exit-status proc)))
+                          (failure
+                           (and (not ok)
+                                (not (process-get proc 'cancelled))
+                                (progn
+                                  ;; It may not all have been read.
+                                  (when-let* ((p (get-buffer-process errors)))
+                                    (while (accept-process-output p 0.1 nil t)))
+                                  (eglot-trx-docview-go--doc-failure
+                                   (with-current-buffer errors
+                                     (buffer-string)))))))
+                     (funcall clean-up)
+                     (cond
+                      ((process-get proc 'cancelled))
+                      (failure (funcall done 'error failure))
+                      ;; Otherwise, failing means "no such symbol" or a
+                      ;; package outside the build: nothing to show.
+                      (t (funcall done 'ok
+                                  (and ok (not (string-blank-p output))
+                                       (list :text output :mode mode
+                                             :args args)))))))))
+            (error (funcall clean-up)
+                   (signal (car err) (cdr err))))))
+    (lambda ()
+      (process-put proc 'cancelled t)
+      (when (process-live-p proc) (delete-process proc)))))
 
 (defun eglot-trx-docview-go--code-mode (mode)
   "Return the major mode to fontify Go code with, MODE if it is one."

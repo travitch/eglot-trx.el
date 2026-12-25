@@ -123,6 +123,40 @@
       (should (equal arguments '(:project "/p/" :external ("/lib/"))))
       (should-not eglot-trx-sandbox--project))))
 
+(ert-deftest eglot-trx-sandbox-eglot-test-tool-command ()
+  "Commands besides servers are sandboxed if the mode is on."
+  (let ((eglot-trx-sandbox-backend 'bwrap)
+        (eglot-trx-sandbox-mode t)
+        (project-find-functions (list (lambda (_) '(eglot-trx-test))))
+        (default-directory "/p/sub/")
+        arguments)
+    (cl-letf (((symbol-function 'eglot-trx-sandbox-command)
+               (lambda (&rest args) (setq arguments args) '("env" "x"))))
+      (let ((command (eglot-trx-sandbox-tool-command 'go-doc '("go" "doc"))))
+        (should (equal command '("env" "x")))
+        (should (equal (eglot-trx--command-sandbox command)
+                       '(go-doc "go" "doc"))))
+      (should (equal arguments '(go-doc ("go" "doc") :project "/p/"
+                                        :external ("/lib/")
+                                        :directory "/p/sub/")))
+      (eglot-trx-sandbox-tool-command 'stratalsp-dump '("s"))
+      (should (equal arguments '(stratalsp-dump ("s"))))
+      (setq arguments nil)
+      (let ((default-directory "/ssh:host:/p/"))
+        (should (equal (eglot-trx-sandbox-tool-command 'go-doc '("go")) '("go"))))
+      (let ((eglot-trx-sandbox-backend 'none))
+        (should (equal (eglot-trx-sandbox-tool-command 'go-doc '("go")) '("go"))))
+      (let ((eglot-trx-sandbox-mode nil))
+        (should (equal (eglot-trx-sandbox-tool-command 'go-doc '("go")) '("go"))))
+      (should-not arguments))))
+
+(ert-deftest eglot-trx-sandbox-eglot-test-tool-profiles ()
+  "Commands follow changes to their servers' profiles, and see no more."
+  (let ((eglot-trx-sandbox-profiles '((gopls :read ("/x")))))
+    (should (member "/x" (plist-get (eglot-trx-sandbox-profile 'go-doc) :read)))
+    (should-not (plist-get (eglot-trx-sandbox-profile 'go-doc) :network))
+    (should-not (plist-get (eglot-trx-sandbox-profile 'stratalsp-dump) :project))))
+
 (ert-deftest eglot-trx-sandbox-eglot-test-cargo-lock ()
   "Cargo.lock exists for crates only, and is not somewhere else."
   (let ((dir (file-truename (make-temp-file "eglot-trx-test" t))))

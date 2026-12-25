@@ -542,15 +542,29 @@
         (eglot-trx-docview--inflight (make-hash-table :test #'equal))
         (eglot-trx-docview-network t)
         result)
-    (cl-letf (((symbol-function 'url-retrieve)
-               (lambda (&rest _) (error "No network"))))
+    (cl-letf (((symbol-function 'eglot-trx-download)
+               (lambda (_ done &rest _) (funcall done 'error "No network") #'ignore)))
       (eglot-trx-docview-fetch "https://x.test/s"
                                (lambda (s d) (setq result (cons s d)))))
     (should (equal result '(error . "No network")))
     (should (= 0 (hash-table-count eglot-trx-docview--inflight)))
     (should (equal (eglot-trx-cache-get eglot-trx-docview--cache
                                         "https://x.test/s")
-                   '(error . "No network")))))
+                   '(error . "No network")))
+    ;; What the user can do something about is not remembered.
+    (cl-letf (((symbol-function 'eglot-trx-download)
+               (lambda (_ done &rest _) (funcall done 'refused "No curl") #'ignore)))
+      (eglot-trx-docview-fetch "https://x.test/t"
+                               (lambda (s d) (setq result (cons s d)))))
+    (should (equal result '(error . "No curl")))
+    (should-not (eglot-trx-cache-get eglot-trx-docview--cache
+                                     "https://x.test/t"))
+    ;; Bodies are decoded.
+    (cl-letf (((symbol-function 'eglot-trx-download)
+               (lambda (_ done &rest _) (funcall done 'ok "caf\303\251") #'ignore)))
+      (eglot-trx-docview-fetch "https://x.test/u"
+                               (lambda (s d) (setq result (cons s d)))))
+    (should (equal result '(ok . "caf\u00e9")))))
 
 (defun eglot-trx-docview-test--render (dom)
   "Render DOM as plain text."
@@ -1313,7 +1327,10 @@ of the vector" text)))
   "Return what `eglot-trx-docview-java--jar-entry' gives for ENTRY of JAR."
   (let ((result 'pending))
     (should (functionp (eglot-trx-docview-java--jar-entry
-                        jar entry (lambda (html) (setq result html)))))
+                        jar entry
+                        (lambda (status html)
+                          (setq result (if (eq status 'ok) html
+                                         (list status html)))))))
     (should (eglot-trx-docview-test--settle
              (lambda () (not (eq result 'pending)))))
     result))
@@ -1342,14 +1359,62 @@ of the vector" text)))
           (let* ((called nil)
                  (before (length (process-list)))
                  (cancel (eglot-trx-docview-java--jar-entry
-                          jar "demo/Thing.html" (lambda (_) (setq called t)))))
+                          jar "demo/Thing.html" (lambda (&rest _) (setq called t)))))
             (should (> (length (process-list)) before))
             (funcall cancel)
             (eglot-trx-docview-test--settle
              (lambda () (= (length (process-list)) before)))
             (should (= (length (process-list)) before))
-            (should-not called)
-            (should-not (get-buffer " *eglot-trx unzip*"))))
+            (should-not called)))
+      (delete-directory dir t))))
+
+(ert-deftest eglot-trx-docview-test-javadoc-unreadable-jar ()
+  "Failing to read a jar is not taken for the page not being there."
+  (let* ((eglot-trx-docview-java--cache nil)
+         (eglot-trx-docview--cache (eglot-trx-cache-memory-create))
+         (eglot-trx-docview-network nil)
+         (web nil)
+         (javadoc '(:kind type :package "demo" :class "Thing")))
+    (cl-letf (((symbol-function 'eglot-trx-docview-java-local-pages)
+               (lambda (_) '(("a" jar "/a.jar" "demo/Thing.html")
+                             ("b" jar "/b.jar" "demo/Thing.html"))))
+              ((symbol-function 'eglot-trx-docview-java-web-url)
+               (lambda (_) web))
+              ((symbol-function 'eglot-trx-docview-java--jar-entry)
+               (lambda (jar _ done)
+                 (if (equal jar "/a.jar")
+                     (error "No sandbox")
+                   (funcall done 'ok nil))
+                 nil)))
+      (should (equal (eglot-trx-docview-test--javadoc javadoc)
+                     '(error . "No sandbox")))
+      (should-not eglot-trx-docview-java--cache)
+      ;; Nor is it hidden by there being nothing on the web.
+      (setq web "https://x.test/Thing.html")
+      (should (equal (eglot-trx-docview-test--javadoc javadoc)
+                     '(error . "No sandbox"))))))
+
+(ert-deftest eglot-trx-docview-test-javadoc-download-file ()
+  "Jars are complete once they are there."
+  (let* ((dir (make-temp-file "eglot-trx-test" t))
+         (file (expand-file-name "g/a.jar" dir))
+         (inhibit-message t)
+         (result '(ok "\377\0\n")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'eglot-trx-download)
+                   (lambda (_ done &rest _)
+                     (should-not (file-exists-p file))
+                     (apply done result))))
+          (eglot-trx-docview-java--download "https://x.test/a.jar" file)
+          (should (equal (with-temp-buffer
+                           (set-buffer-multibyte nil)
+                           (insert-file-contents-literally file)
+                           (buffer-string))
+                         "\377\0\n"))
+          (delete-file file)
+          (setq result '(error "HTTP 404"))
+          (eglot-trx-docview-java--download "https://x.test/a.jar" file)
+          (should-not (directory-files (file-name-directory file) nil "a")))
       (delete-directory dir t))))
 
 (ert-deftest eglot-trx-docview-test-javadoc-cache ()
@@ -2480,6 +2545,37 @@ Println formats.\n\n---\n\n[`fmt.Println` on pkg.go.dev](https://pkg.go.dev/fmt#
           (should-not (pkg "goroot/src/"))
           (should-not (pkg "elsewhere/")))
       (delete-directory root t))))
+
+(ert-deftest eglot-trx-docview-test-go-doc-failure ()
+  "Failures are shown, unless there just is nothing to show."
+  (let ((dir (make-temp-file "eglot-trx-go" t)))
+    (unwind-protect
+        (cl-flet ((result (script)
+                    (let ((eglot-trx-docview-go-program
+                           (expand-file-name "go" dir))
+                          (eglot-trx-sandbox-mode nil)
+                          (result nil))
+                      (with-temp-file eglot-trx-docview-go-program
+                        (insert "#!/bin/sh\n" script "\n"))
+                      (set-file-modes eglot-trx-docview-go-program #o755)
+                      (eglot-trx-docview-go--doc-request
+                       '(:go-package "fmt")
+                       (lambda (&rest args) (setq result args)))
+                      (with-timeout (10)
+                        (while (not result) (accept-process-output nil 0.01)))
+                      result)))
+          (should (equal "doc\n" (plist-get (cadr (result "echo doc")) :text)))
+          (should (equal (result "echo 'doc: no symbol' >&2; exit 1") '(ok nil)))
+          (pcase-let ((`(,status ,message)
+                       (result "echo 'bwrap: no permission' >&2; exit 1")))
+            (should (eq status 'error))
+            (should (string-search "bwrap: no permission" message)))
+          (should (string-search
+                   "go mod download"
+                   (cadr (result "echo 'x: module lookup disabled by GOPROXY=off' >&2; exit 1")))))
+      (delete-directory dir t)))
+  (should-not (get-buffer " *eglot-trx go doc*"))
+  (should-not (get-buffer " *eglot-trx go doc errors*")))
 
 (ert-deftest eglot-trx-docview-test-go-doc-args ()
   "go doc is given directories, except in the module cache."

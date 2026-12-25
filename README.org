@@ -314,9 +314,52 @@ If Emacs needs libraries in unusual places to start, add them to
 ~eglot-trx-sandbox-timeout~ seconds (10), and when not used for
 ~eglot-trx-sandbox-idle-timeout~ seconds (60).
 
-Of the documentation view, only HTML parsing is sandboxed: fetching pages,
-parsing JSON and highlighting code examples (with tree-sitter, in tree-sitter
-modes) happen in your Emacs.
+Pages are downloaded by ~curl~ (7.84 or later) and read from =-javadoc.jar= files
+by ~unzip~, each in a sandbox of its own; see below. Parsing JSON and highlighting
+code examples (with tree-sitter, in tree-sitter modes) happen in your Emacs. Maven
+is not sandboxed, and ~go doc~ is with ~eglot-trx-sandbox-mode~.
+
+*** Downloads
+
+~curl~ handles what servers send: TLS, HTTP and compression. It runs once for each
+page, can neither write files nor start programs, and sees only system libraries
+and certificates. *It has no network access of its own*, as a sandbox alone can
+allow the network or not, but not choose which hosts can be reached. All it can connect to is
+a relay in your Emacs, by a Unix socket made for that download, and the relay is
+where access is controlled:
+
+- It connects only to the host and port of the page being fetched, even if a
+  server exploits a bug and takes over ~curl~.
+- It refuses hosts that turn out to be on your machine or a private network.
+- It cannot see which page of a host is requested, as that is encrypted between
+  ~curl~ and the server. So it restricts hosts and ports, not complete URLs.
+
+Complete URLs are checked by Emacs before ~curl~ gets them. That includes
+redirects, which ~curl~ only reports: each is checked, and fetched by a new ~curl~
+with a relay for its host. Pages must use HTTPS on the usual port, and redirects
+must stay on the same host. If you see a message that something was refused,
+these allow more:
+
+#+begin_src emacs-lisp
+(setq eglot-trx-download-redirect-hosts '("docs.example.org")) ; others may redirect there
+;; Hosts on this machine or a private network, where HTTP and any port are fine,
+;; such as for eglot-trx-docview-go-pkgsite-url or
+;; eglot-trx-docview-java-repository-url.
+(setq eglot-trx-download-local-hosts '("localhost:8080" "nexus.example.com"))
+#+end_src
+
+Pages are limited to ~eglot-trx-download-max-size~ bytes (32 MB) once uncompressed,
+and ~eglot-trx-download-timeout~ seconds (30). To trust another certificate
+authority, set the environment variable =SSL_CERT_FILE=. Proxies, whether set in
+the environment or in ~url-proxy-services~, are not supported. Without a suitable
+~curl~, sections that need the network show an error. With the backend ~none~, ~curl~
+is not confined, but still uses the relay; on Windows, which has none, ~curl~
+connects itself, and only URLs are checked.
+
+~unzip~ sees only the one archive and system libraries, has no network access, and
+can extract at most ~eglot-trx-unzip-max-size~ bytes (32 MB). A replacement in
+~eglot-trx-docview-java-unzip-program~ that runs other programs needs changes to the
+profile ~unzip~.
 
 *** Language servers
 
@@ -377,13 +420,20 @@ in ~eglot-trx-sandbox-profiles~:
 
 Be careful with ~:network~ and ~:write~: together with the project's code, the
 former lets it be sent elsewhere, and what is written to a shared cache is used
-outside of the sandbox. Commands that Emacs itself runs, such as tests started
-from a code lens, are not in the sandbox.
+outside of the sandbox.
+
+With the mode, two commands that Emacs itself runs are in a sandbox, too: ~go doc~,
+for the documentation view, with the profile ~go-doc~ (that of gopls, with any
+changes you made to it), and stratalsp's dumps, with ~stratalsp-dump~, which can
+read only the text dumped. ~go doc~ then cannot download modules, and says if
+one is missing. Other commands, such as tests started from a code lens, are not
+in the sandbox.
 
 *** Profiles
 
-What a sandboxed process may do is a profile: ~html-parser~, those of the
-language servers above, and ~language-server~, which these inherit from.
+What a sandboxed process may do is a profile: ~html-parser~, ~downloader~, ~unzip~,
+those of the language servers and commands above, and ~language-server~, which
+these inherit from.
 ~eglot-trx-sandbox-profiles~ changes profiles and adds new ones, which mean the
 same on Linux and macOS. This adds one for another server:
 
@@ -399,7 +449,8 @@ same on Linux and macOS. This adds one for another server:
 - ~:capabilities~ are ~subprocesses~, ~jit~, ~debug~ and ~nested-sandbox~.
   ~language-server~ has none of them.
 - ~:project~, the access to the project, is ~nil~, ~read~ or ~write~.
-- ~:network~ is ~nil~, ~loopback~, ~outbound~ or ~full~.
+- ~:network~ is ~nil~, ~loopback~, ~outbound~, ~full~ or ~relay~: no network, but one
+  Unix socket, whose other end decides what can be reached.
 - ~:read~ and ~:write~ are files and directories; ~libraries~, ~system~ and ~emacs~
   stand for those of the system and of Emacs, ~program~ for the program run. There
   are also forms for files that depend on the project or the environment.
@@ -420,7 +471,8 @@ unless it is listed in ~:accept~. If a capability is not available, as
 ~nested-sandbox~ on macOS, the program does not run.
 
 ~C-h f eglot-trx-sandbox-define-profile~ has the details. ~eglot-trx-sandbox-wrap~
-returns the command running a program with a profile. System calls are filtered
+returns the command running a program with a profile, and ~eglot-trx-sandbox-run~
+runs one and collects its output. System calls are filtered
 with ~bwrap~ only, on x86-64, AArch64 and 64-bit RISC-V.
 
 ** Writing sources

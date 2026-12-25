@@ -173,6 +173,11 @@ table; it is missing if they do not have the call.")
      (socket) (socketpair) (connect) (bind) (listen) (accept) (accept4)
      (shutdown) (getsockname) (getpeername) (setsockopt) (getsockopt)
      (sendto) (sendmsg) (sendmmsg) (recvfrom) (recvmsg) (recvmmsg))
+    (unix-client
+     "Connect to Unix sockets, and use the connections."
+     (socket (0 in 1)) (socketpair (0 in 1)) (connect) (shutdown)
+     (getsockname) (getpeername) (setsockopt) (getsockopt)
+     (sendto) (sendmsg) (sendmmsg) (recvfrom) (recvmsg) (recvmmsg))
     (processes
      "Create processes and run programs."
      (fork) (vfork) (clone (0 no-bits #x7e030000)) (execve) (execveat))

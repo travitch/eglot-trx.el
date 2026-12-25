@@ -120,6 +120,20 @@ That is t if it is allowed, or the number of the error."
           (should (equal in-loose
                          (apply #'eglot-trx-seccomp-test--call loose arch call))))))))
 
+(ert-deftest eglot-trx-seccomp-test-unix-client ()
+  "Clients of Unix sockets cannot use others, or be servers."
+  (dolist (arch '(x86_64 aarch64 riscv64))
+    (let ((filter (eglot-trx-seccomp-filter '(deny-except basic) '(unix-client)
+                                            arch)))
+      (pcase-dolist (`(,allowed . ,call)
+                     '((t socket 1) (nil socket 2) (nil socket 10)
+                       (nil socket 16) (t socketpair 1) (t connect)
+                       (t sendmsg) (nil bind) (nil listen) (nil accept4)))
+        (ert-info ((format "%s %S" arch call))
+          (should (eq allowed
+                      (eq t (apply #'eglot-trx-seccomp-test--call
+                                   filter arch call)))))))))
+
 (ert-deftest eglot-trx-seccomp-test-exceptions ()
   "Exceptions, groups or rules, are allowed under either policy."
   (dolist (policy '((allow-except debug kernel) (deny-except basic)))

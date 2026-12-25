@@ -78,6 +78,9 @@ server may do, see `eglot-trx-sandbox-profiles'."
   :group 'eglot-trx-sandbox
   :risky t)
 
+;; Defined below.
+(defvar eglot-trx-sandbox-mode)
+
 ;;;; Profiles
 
 (defun eglot-trx-sandbox--cargo-lock (project)
@@ -193,6 +196,18 @@ Create it if needed: Cargo cannot, as it can only write the file."
   :inherit 'language-server
   :home "stratalsp")
 
+;; Commands that Emacs runs besides servers, with their programs.
+
+(eglot-trx-sandbox-define-profile 'go-doc
+  ;; With its home, too, to share its caches.
+  :inherit 'gopls)
+
+(eglot-trx-sandbox-define-profile 'stratalsp-dump
+  ;; It only reads the file that is its argument.
+  :inherit 'stratalsp
+  :project nil
+  :home "stratalsp-dump")
+
 ;;;; Eglot
 
 (defun eglot-trx-sandbox-server-profile (command)
@@ -207,6 +222,32 @@ Return nil if `eglot-trx-sandbox-servers' does not have it."
                command)
    when (and tail (cl-subsetp arguments (cdr tail) :test #'equal))
    return profile))
+
+(defun eglot-trx-sandbox--external-roots (project)
+  "Return the external roots of PROJECT that are on this machine."
+  (and project (cl-remove-if #'file-remote-p (project-external-roots project))))
+
+(defun eglot-trx-sandbox-tool-command (profile command)
+  "Return the command to run COMMAND by the sandbox profile PROFILE.
+COMMAND, a list of strings, is one that Emacs runs in `default-directory',
+besides language servers.  Return it as it is without
+`eglot-trx-sandbox-mode', or if that directory is remote."
+  (if (or (not eglot-trx-sandbox-mode)
+          (file-remote-p default-directory)
+          (eq 'none (eglot-trx-sandbox--backend)))
+      command
+    (let* ((project (and (plist-get (eglot-trx-sandbox-profile profile) :project)
+                         (project-current)))
+           (sandboxed
+            (if (plist-get (eglot-trx-sandbox-profile profile) :project)
+                (eglot-trx-sandbox-command
+                 profile command
+                 :project (if project (project-root project) default-directory)
+                 :external (eglot-trx-sandbox--external-roots project)
+                 :directory default-directory)
+              (eglot-trx-sandbox-command profile command))))
+      (cons (propertize (car sandboxed) 'eglot-trx-sandbox (cons profile command))
+            (cdr sandboxed)))))
 
 (defvar eglot-trx-sandbox--project nil
   "The project that Eglot is starting a server for, or nil.")
@@ -226,10 +267,8 @@ This is advice for the value of `eglot--cmd'."
                         ;; Eglot runs servers in the project's root.
                         :project default-directory
                         :external
-                        (and eglot-trx-sandbox--project
-                             (cl-remove-if #'file-remote-p
-                                           (project-external-roots
-                                            eglot-trx-sandbox--project))))))
+                        (eglot-trx-sandbox--external-roots
+                         eglot-trx-sandbox--project))))
         ;; For `eglot-trx-server-command'.
         (cons (propertize (car sandboxed)
                           'eglot-trx-sandbox (cons profile command))
@@ -248,6 +287,8 @@ Also confine changes of `eglot-withhold-process-id'.  This is advice for
   "Global minor mode to run language servers in a sandbox.
 `eglot-trx-sandbox-servers' has the servers and their profiles, and
 \\[eglot-trx-sandbox-describe-profile] shows what a profile allows.
+\"go doc\" and the dumps of stratalsp are run in a sandbox, too, by the
+profiles `go-doc' and `stratalsp-dump'.
 
 This is for servers that Eglot starts from now on: use
 \\[eglot-reconnect] to restart one.  If the sandbox does not work, they

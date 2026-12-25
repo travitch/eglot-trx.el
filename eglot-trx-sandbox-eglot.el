@@ -116,7 +116,9 @@ Create it if needed: Cargo cannot, as it can only write the file."
           (env "GOROOT" nil)
           (env "GOMODCACHE" nil)
           (env "GOPATH" "~/go" "pkg/mod")
-          "~/.config/go/env")
+          ;; Its environment, on GNU/Linux and macOS.
+          "~/.config/go/env"
+          "~/Library/Application Support/go/env")
   :environment '("GOROOT" "GOPATH" "GOMODCACHE" "GOFLAGS" "GOPRIVATE"
                  "GOTOOLCHAIN" "GOWORK" "GOOS" "GOARCH" "GOEXPERIMENT"
                  "CGO_ENABLED"
@@ -125,7 +127,8 @@ Create it if needed: Cargo cannot, as it can only write the file."
 (eglot-trx-sandbox-define-profile 'clangd
   :inherit 'language-server
   :home "clangd"
-  :read '("~/.config/clangd")
+  ;; Its configuration, on GNU/Linux and macOS.
+  :read '("~/.config/clangd" "~/Library/Preferences/clangd")
   ;; Its index.
   :write '((project ".cache/clangd")))
 
@@ -136,7 +139,9 @@ Create it if needed: Cargo cannot, as it can only write the file."
           (env "CONDA_PREFIX" nil)
           (env "PYENV_ROOT" "~/.pyenv" "versions")
           (env "WORKON_HOME" "~/.virtualenvs")
+          ;; Packages of the user, on GNU/Linux and macOS.
           "~/.local/lib"
+          "~/Library/Python"
           "~/.local/share/uv/python"
           "~/.local/share/virtualenvs"
           "~/.cache/pypoetry/virtualenvs")

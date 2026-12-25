@@ -343,7 +343,9 @@ sandbox does not work, the servers in the list do not start. A server
   cannot download any: run ~cargo fetch~, ~go mod download~ or the like yourself.
 - sees nothing else of your home directory than toolchains and downloaded
   dependencies, without credentials. It has a home directory of its own for each
-  project, in ~eglot-trx-sandbox-home-directory~. Caches are there, so servers
+  project, in ~eglot-trx-sandbox-home-directory~, where it finds what it may read
+  of yours by the same names, such as =~/.cargo/registry=: bubblewrap mounts them
+  there, and on macOS there are symbolic links to them. Caches are there, so servers
   index projects again the first time; delete the directory to free the space.
 - only gets the environment variables in its profile.
 
@@ -402,8 +404,10 @@ same on Linux and macOS. This adds one for another server:
   stand for those of the system and of Emacs, ~program~ for the program run. There
   are also forms for files that depend on the project or the environment.
 - ~:home~ names a private home directory for each project, kept for caches and the
-  like, and ~:tmp~ gives a private directory for temporary files.
-- ~:environment~ names the variables passed on, and ~:memory~ limits memory.
+  like, with what ~:read~ and ~:write~ give of your home directory at the same
+  places; ~:tmp~ gives a private directory for temporary files.
+- ~:environment~ names the variables passed on, or sets them, possibly only if they
+  are not set (~(default "RUSTUP_HOME" "~/.rustup")~); ~:memory~ limits memory.
 - ~:bwrap~ and ~:seatbelt~ add system calls, options and rules specific to one of
   the systems.
 

@@ -151,13 +151,17 @@ servers debug processes and read a directory:
 :home NAME -- A string: have a home directory of its own, in the directory
   NAME of `eglot-trx-sandbox-home-directory', one for each project.  It
   is created if needed, and kept, for caches and the like.  Paths in the
-  real home directory given by :read and :write are still accessible.
+  real home directory given by :read and :write are still accessible,
+  and are in it, too, by the same names relative to it.
 :tmp BOOLEAN -- Whether there is a private directory for temporary files.
 :environment VARIABLES -- Names of the environment variables to keep, or
   strings NAME=VALUE; the last one for a variable counts.  In VALUE,
   \"{home}\" is the directory of :home, by a name that is valid outside
   of the sandbox, too.  (offline VARIABLE...) are only for programs
-  without access to the network outside of this machine.
+  without access to the network outside of this machine.  (default NAME
+  FILE) keeps NAME, or else sets it to FILE, expanded outside of the
+  sandbox: for programs that find files in the home directory, which
+  :home changes.
 :memory BYTES -- Limit of each process's address space, or nil.
 :strict BOOLEAN -- Whether not to run if a restriction is not enforced.
 :accept LIMITS -- Restrictions that need not be enforced: neither
@@ -321,11 +325,24 @@ If it is not installed, signal an error with GUIDANCE."
   "Return the paths that Emacs, run by BACKEND, needs to read.
 These are the parts of its installation, which may be anywhere, and
 `eglot-trx-sandbox-extra-paths'."
-  `(,@(if (eq backend 'bwrap)
-          ;; Not the directory: it may be that of all programs.
-          (list (eglot-trx-sandbox--emacs)
-                (alist-get 'dump-file-name (pdumper-stats)))
-        (list (file-name-directory (eglot-trx-sandbox--emacs))))
+  `(,@(cond
+       ((eq backend 'bwrap)
+        ;; Not the directory: it may be that of all programs.
+        (list (eglot-trx-sandbox--emacs)
+              (alist-get 'dump-file-name (pdumper-stats))))
+       ;; Emacs.app finds its files by its bundle, which it cannot open
+       ;; without Info.plist and the bundle's directories.
+       ((string-match "\\`\\(.*?\\.app\\)/Contents/MacOS/"
+                      (eglot-trx-sandbox--emacs))
+        (list (match-string 1 (eglot-trx-sandbox--emacs))))
+       (t (list (file-name-directory (eglot-trx-sandbox--emacs)))))
+    ;; Emacs.app ends if it sees its cached colors, Emacs.clr, but
+    ;; cannot read them.  They are nothing secret.  They are in the home
+    ;; directory of the user database, whatever HOME is.
+    ,@(and (eq system-type 'darwin) (featurep 'ns)
+           (list (expand-file-name
+                  "Library/Colors"
+                  (expand-file-name (concat "~" (user-login-name))))))
     ,lisp-directory ,data-directory ,exec-directory
     ;; The system's directory of native code.
     ,@(last (bound-and-true-p native-comp-eln-load-path))
@@ -335,10 +352,12 @@ These are the parts of its installation, which may be anywhere, and
   '((bwrap "/usr/lib" "/usr/lib32" "/usr/lib64" "/lib" "/lib32" "/lib64"
            "/usr/local/lib" "/usr/local/lib64" "/etc/ld.so.cache"
            "/nix/store" "/gnu/store")
-    ;; Of the system, Homebrew, MacPorts and Nix.
+    ;; Of the system, Homebrew, MacPorts and Nix.  The LibreSSL of
+    ;; Security.framework reads /etc/ssl/openssl.cnf when it is loaded,
+    ;; and ends the program if it cannot; rustup is one that links it.
     (sandbox-exec "/usr/lib" "/usr/share" "/System/Library" "/usr/local"
                   "/opt/homebrew" "/opt/local" "/nix/store"
-                  "/private/var/db/timezone"))
+                  "/private/var/db/timezone" "/private/etc/ssl"))
   "The system's libraries, by backend.")
 
 (defconst eglot-trx-sandbox--system
@@ -474,6 +493,11 @@ those of its property :environment."
                                append (pcase element
                                         (`(offline . ,variables)
                                          (and offline variables))
+                                        (`(default ,name ,file)
+                                         (list (if (getenv name)
+                                                   name
+                                                 (concat name "="
+                                                         (expand-file-name file)))))
                                         (_ (list element)))
                                into variables
                                finally return (append variables more)))
@@ -805,10 +829,15 @@ PROFILE is a plist."
        ;; The last rule that applies counts.
        ,@(unless (string-empty-p protected)
            (list (format "(deny file-write* %s)" protected)))
-       ,(if (eglot-trx-sandbox--can-p profile 'subprocesses)
-            "(allow process-exec process-fork)"
-          (format "(allow process-exec (literal %S))"
-                  (substring-no-properties (file-truename program))))
+       ,(cond
+         ((eglot-trx-sandbox--can-p profile 'subprocesses)
+          "(allow process-exec process-fork)")
+         ;; As with bubblewrap, running another program in the process
+         ;; is not creating one: wrappers, such as scripts of Homebrew,
+         ;; do it.
+         ((eq (plist-get profile :base) 'general) "(allow process-exec)")
+         (t (format "(allow process-exec (literal %S))"
+                    (substring-no-properties (file-truename program)))))
        ,@(when (eglot-trx-sandbox--can-p profile 'debug)
            '("(allow mach-priv-task-port (target same-sandbox))"))
        ,@(when (eq (plist-get profile :base) 'general)
@@ -821,30 +850,175 @@ PROFILE is a plist."
        "")
      "\n")))
 
+(defvar eglot-trx-sandbox--shim-directory "/usr/bin/"
+  "Where the shims of Xcode's programs are.")
+
+(defvar eglot-trx-sandbox--shims (make-hash-table :test #'equal)
+  "The programs that shims run, by the shims' file names.")
+
+(defun eglot-trx-sandbox--unshim (program)
+  "Return the program that PROGRAM runs if it is a shim of Xcode's.
+Otherwise, return PROGRAM.  Programs such as /usr/bin/clangd only run
+the one of the developer tools chosen, which a sandbox would have to let
+them start; this runs that directly, as `xcrun --find' says."
+  (if (not (equal (file-name-directory (file-truename program))
+                  eglot-trx-sandbox--shim-directory))
+      program
+    (with-memoization (gethash program eglot-trx-sandbox--shims)
+      (or (when-let* ((xcrun (executable-find "xcrun")))
+            (with-temp-buffer
+              (let ((default-directory "/"))
+                (when (eql 0 (call-process xcrun nil '(t nil) nil "--find"
+                                           (file-name-nondirectory program)))
+                  (let ((found (string-trim (buffer-string))))
+                    (and (file-name-absolute-p found)
+                         (file-executable-p found)
+                         (not (equal (file-truename found)
+                                     (file-truename program)))
+                         found))))))
+          program))))
+
+(defvar eglot-trx-sandbox--sdk nil
+  "The SDK of macOS that `xcrun' chooses, or `none', once known.")
+
+(defun eglot-trx-sandbox--sdk-environment (environment)
+  "Return ENVIRONMENT with SDKROOT, as a shim of Xcode's would set it.
+Compilers and clangd run xcrun to find the SDK otherwise, which they
+cannot without subprocesses.  Leave a value in ENVIRONMENT alone."
+  (unless eglot-trx-sandbox--sdk
+    (setq eglot-trx-sandbox--sdk
+          (or (when-let* ((xcrun (executable-find "xcrun")))
+                (with-temp-buffer
+                  (let ((default-directory "/"))
+                    (when (eql 0 (call-process xcrun nil '(t nil) nil
+                                               "--show-sdk-path"))
+                      (let ((sdk (string-trim (buffer-string))))
+                        (and (file-name-absolute-p sdk)
+                             (file-directory-p sdk)
+                             sdk))))))
+              'none)))
+  (if (or (eq eglot-trx-sandbox--sdk 'none)
+          (cl-some (lambda (v) (string-prefix-p "SDKROOT=" v)) environment))
+      environment
+    (cons (concat "SDKROOT=" eglot-trx-sandbox--sdk) environment)))
+
+(defun eglot-trx-sandbox--mirror (home paths)
+  "Make the PATHS in the home directory appear in HOME, the private one.
+HOME gets symbolic links to them, by the same names relative to it as
+relative to the home directory, so that programs looking there find
+them.  This is what bubblewrap does by mounting HOME at the home
+directory.  The links give no access: the rules of sandbox-exec apply to
+the files that they lead to.
+
+Return the links, and the directories in HOME leading to them, which the
+sandbox must protect: the program can write in HOME, and could make
+Emacs create links elsewhere, or replace them."
+  (let ((real (directory-file-name (expand-file-name "~")))
+        (mirrored nil)
+        (protected nil))
+    (dolist (path (sort (copy-sequence paths) :key #'length))
+      (when (and (file-exists-p path)
+                 (eglot-trx-sandbox--within-p path (list real))
+                 (not (equal path real))
+                 ;; Not HOME, nor what holds it or is in it.
+                 (not (eglot-trx-sandbox--within-p home (list path)))
+                 (not (eglot-trx-sandbox--within-p path (list home)))
+                 ;; It is there with what holds it.
+                 (not (eglot-trx-sandbox--within-p path mirrored)))
+        (let* ((names (split-string (file-relative-name path real) "/" t))
+               (directory home)
+               (link nil))
+          (when (catch 'refused
+                  (dolist (name (butlast names))
+                    (setq directory (expand-file-name name directory))
+                    (unless (or (file-symlink-p directory)
+                                (file-exists-p directory))
+                      (ignore-errors (make-directory directory)))
+                    ;; What the program made there is not to be trusted.
+                    (when (or (file-symlink-p directory)
+                              (not (file-directory-p directory)))
+                      (throw 'refused nil))
+                    (push directory protected))
+                  t)
+            (setq link (expand-file-name (car (last names)) directory))
+            (unless (equal (file-symlink-p link) path)
+              ;; What is there, the program made: keep it, but aside.
+              (when (or (file-symlink-p link) (file-exists-p link))
+                (rename-file link (make-temp-name (concat link ".shadowed-"))))
+              (make-symbolic-link path link)
+              ;; Directories may have been replaced by links meanwhile.
+              (unless (equal (file-truename directory) directory)
+                (delete-file link)
+                (error "Not mirroring %s in %s, which was changed" path home)))
+            (push link protected)
+            (push path mirrored)))))
+    (delete-dups (nreverse protected))))
+
+(defun eglot-trx-sandbox--java-options (environment home)
+  "Return ENVIRONMENT, with Java told that its home directory is HOME.
+Java finds it in the user database, not in HOME."
+  (let* ((variable (cl-find-if (lambda (v) (string-prefix-p "JDK_JAVA_OPTIONS=" v))
+                               environment))
+         ;; Options there are separated by spaces, but can be quoted.
+         (mark (cond ((not (string-search "\"" home)) "\"")
+                     ((not (string-search "'" home)) "'"))))
+    (if (not mark)
+        environment
+      (cons (concat (or variable "JDK_JAVA_OPTIONS=")
+                    (and variable " ")
+                    "-Duser.home=" mark home mark)
+            (delete variable (copy-sequence environment))))))
+
 (defun eglot-trx-sandbox--seatbelt (profile command directory home)
   "Return how to run COMMAND in DIRECTORY with sandbox-exec.
 PROFILE is a plist, and HOME its private home directory or nil.  The
 value is that of `eglot-trx-sandbox-wrap'."
   (let* ((sandbox-exec (eglot-trx-sandbox--program
                         "sandbox-exec" "it should come with macOS, in /usr/bin"))
-         (program (or (executable-find (car command))
-                      (error "Program `%s' not found" (car command))))
+         (found (or (executable-find (car command))
+                    (error "Program `%s' not found" (car command))))
+         (program (eglot-trx-sandbox--unshim found))
          (tmp (and (plist-get profile :tmp)
                    (let ((temporary-file-directory
                           (eglot-trx-sandbox--session-directory)))
-                     (make-temp-file "tmp-" t)))))
+                     (make-temp-file "tmp-" t))))
+         (protected (and home
+                         (eglot-trx-sandbox--mirror
+                          home (eglot-trx-sandbox--expand-paths
+                                (append (plist-get profile :read)
+                                        (plist-get profile :write))
+                                'sandbox-exec))))
+         (environment
+          (apply #'eglot-trx-sandbox--environment profile home
+                 (append (and home (list (concat "HOME=" home)))
+                         (and tmp (list (concat "TMPDIR=" tmp "/")))))))
     (cons
-     `(,@(when directory
-           (list (eglot-trx-sandbox--program "sh" "it is needed to run programs")
-                 "-c" "cd \"$0\" && exec \"$@\"" directory))
+     ;; As with bubblewrap, by default in /: the current directory may be
+     ;; one that cannot be read, and Emacs, for one, does not start then.
+     `(,(eglot-trx-sandbox--program "sh" "it is needed to run programs")
+       "-c" "cd \"$0\" && exec \"$@\"" ,(or directory "/")
        ,sandbox-exec "-p"
        ,(eglot-trx-sandbox--seatbelt-profile
-         (eglot-trx-sandbox--merge profile (list :write (list home tmp)))
+         (eglot-trx-sandbox--merge
+          profile
+          (list :write (list home tmp)
+                :seatbelt
+                (list :rules
+                      (and protected
+                           (list (format "(deny file-write* %s)"
+                                         (mapconcat
+                                          (lambda (path)
+                                            (format "(literal %S)"
+                                                    (substring-no-properties path)))
+                                          protected " ")))))))
          program)
        ,program ,@(cdr command))
-     (apply #'eglot-trx-sandbox--environment profile home
-            (append (and home (list (concat "HOME=" home)))
-                    (and tmp (list (concat "TMPDIR=" tmp "/"))))))))
+     (let ((environment (if (equal program found)
+                            environment
+                          (eglot-trx-sandbox--sdk-environment environment))))
+       (if home
+           (eglot-trx-sandbox--java-options environment home)
+         environment)))))
 
 ;;;; What backends can do
 
@@ -908,7 +1082,7 @@ NOTE is a string that says more, or nil."
                         '(unavailable "sandboxes of macOS cannot be nested")
                         '(ok))
            (home ,@(if (plist-get profile :home)
-                       '(limited "programs that ignore HOME, as Java does, do not use it")
+                       '(limited "programs that find it in the user database, not in HOME, do not use it; Java is told about it")
                      '(ok)))
            (tmp ,@(if (plist-get profile :tmp)
                       '(limited "programs that ignore TMPDIR do not use it")

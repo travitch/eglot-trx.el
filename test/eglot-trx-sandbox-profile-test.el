@@ -115,7 +115,13 @@ In BODY, `warnings' are those shown, last first."
                      '("X=/h/x" "OFF=1")))
       (should (equal (eglot-trx-sandbox--environment
                       `(:environment ,variables :network outbound) "/h")
-                     '("X=/h/x"))))))
+                     '("X=/h/x"))))
+    ;; Defaults are names of files outside of the sandbox.
+    (let ((process-environment (cons "HOME=/h/u" process-environment)))
+      (should (equal (eglot-trx-sandbox--environment
+                      '(:environment ((default "A" "~/a") (default "D" "~/d")
+                                      (default "EMPTY" "~/e"))))
+                     '("A=1" "D=/h/u/d" "EMPTY="))))))
 
 (ert-deftest eglot-trx-sandbox-profile-test-bwrap ()
   "The options of bubblewrap follow from the profile."
@@ -200,6 +206,9 @@ In BODY, `warnings' are those shown, last first."
                   (,(format "\n(deny file-write* (subpath %S))" dir)) ())
                  ;; Nothing to write is not everything.
                  (,(rules :base 'general :write '("/missing")) () ("file-write"))
+                 ;; Programs can run others in their process, as bubblewrap
+                 ;; allows, but not create processes.
+                 (,(rules :base 'general) ("(allow process-exec)\n") ("process-fork"))
                  (,(rules :base 'minimal :network 'loopback)
                   ("localhost:*") ("(remote tcp)" "trustd" "network*)\n(allow network*"))
                  (,(rules :base 'minimal :network 'outbound)
@@ -258,6 +267,134 @@ In BODY, `warnings' are those shown, last first."
                          (buffer-string))))))
           (should-not warnings))
       (eglot-trx-sandbox--delete-session-directory)
+      (delete-directory dir t))))
+
+(ert-deftest eglot-trx-sandbox-profile-test-unshim ()
+  "Shims of Xcode's programs are replaced by what they run."
+  (skip-unless (and (executable-find "sh") (not (eq system-type 'windows-nt))))
+  (let* ((dir (file-name-as-directory
+               (file-truename (make-temp-file "eglot-trx-test" t))))
+         (eglot-trx-sandbox--shim-directory (expand-file-name "shims/" dir))
+         (eglot-trx-sandbox--shims (make-hash-table :test #'equal))
+         (exec-path (cons dir exec-path))
+         (real (expand-file-name "tools/tool" dir))
+         (shim (expand-file-name "tool" eglot-trx-sandbox--shim-directory))
+         (other (expand-file-name "other" eglot-trx-sandbox--shim-directory))
+         (elsewhere (expand-file-name "tool" dir)))
+    (unwind-protect
+        (progn
+          (dolist (file (list real shim other elsewhere))
+            (make-directory (file-name-directory file) t)
+            (with-temp-file file (insert "#!/bin/sh\n"))
+            (set-file-modes file #o755))
+          ;; It knows tool, and says that other is itself.
+          (with-temp-file (expand-file-name "xcrun" dir)
+            (insert (format "#!/bin/sh\n[ \"$1\" = --show-sdk-path ] && exec echo %s\ncase \"$2\" in tool) echo %s;; other) echo %s;; *) exit 1;; esac\n"
+                            dir real other)))
+          (set-file-modes (expand-file-name "xcrun" dir) #o755)
+          (should (equal (eglot-trx-sandbox--unshim shim) real))
+          (should (equal (eglot-trx-sandbox--unshim other) other))
+          ;; Only programs there are shims.
+          (should (equal (eglot-trx-sandbox--unshim elsewhere) elsewhere))
+          ;; What shims run gets the SDK that they would set.
+          (let ((eglot-trx-sandbox--sdk nil))
+            (should (equal (eglot-trx-sandbox--sdk-environment '("A=1"))
+                           (list (concat "SDKROOT=" dir) "A=1")))
+            (should (equal (eglot-trx-sandbox--sdk-environment '("SDKROOT=/s"))
+                           '("SDKROOT=/s"))))
+          ;; Without xcrun, nothing changes.
+          (clrhash eglot-trx-sandbox--shims)
+          (let ((exec-path (cdr exec-path)))
+            (cl-letf (((symbol-function 'executable-find) #'ignore))
+              (should (equal (eglot-trx-sandbox--unshim shim) shim)))))
+      (delete-directory dir t))))
+
+(ert-deftest eglot-trx-sandbox-profile-test-mirror ()
+  "The private home has links to what can be read in the home directory."
+  (skip-unless (not (eq system-type 'windows-nt)))
+  (let* ((dir (file-truename (make-temp-file "eglot-trx-test" t)))
+         (real (expand-file-name "real" dir))
+         (home (expand-file-name "private" dir))
+         (outside (expand-file-name "outside" dir))
+         (process-environment (cons (concat "HOME=" real) process-environment)))
+    (unwind-protect
+        (cl-flet ((in (root &rest names)
+                    (expand-file-name (string-join names "/") root)))
+          (dolist (directory (list (in real ".cargo/bin") (in real ".cargo/registry")
+                                   (in real "go/pkg/mod") (in real "project/src")
+                                   (in real "planted/x") (in real "old")
+                                   home outside))
+            (make-directory directory t))
+          ;; The program made these.
+          (make-symbolic-link outside (in home "planted"))
+          (make-directory (in home "old"))
+          (let ((protected
+                 (eglot-trx-sandbox--mirror
+                  home (list (in real ".cargo/bin") (in real ".cargo/registry")
+                             (in real "go/pkg/mod")
+                             (in real "project") (in real "project/src")
+                             (in real "planted/x") (in real "old")
+                             (in real "missing") "/usr" real))))
+            (should (equal (file-symlink-p (in home ".cargo/bin")) (in real ".cargo/bin")))
+            (should (equal (file-symlink-p (in home "go/pkg/mod")) (in real "go/pkg/mod")))
+            (should (equal (file-symlink-p (in home "project")) (in real "project")))
+            ;; What the program made there is kept aside.
+            (should (equal (file-symlink-p (in home "old")) (in real "old")))
+            (should (directory-files home nil "\\`old\\.shadowed-"))
+            ;; Not through a link of the program's.
+            (should-not (directory-files outside nil "\\`[^.]"))
+            (should-not (file-exists-p (in home "missing")))
+            (should (equal (sort protected)
+                           (sort (list (in home ".cargo") (in home ".cargo/bin")
+                                       (in home ".cargo/registry") (in home "go")
+                                       (in home "go/pkg") (in home "go/pkg/mod")
+                                       (in home "project") (in home "old")))))
+            ;; Doing it again changes nothing.
+            (should (equal (sort (eglot-trx-sandbox--mirror
+                                  home (list (in real ".cargo/bin")
+                                             (in real "go/pkg/mod"))))
+                           (sort (list (in home ".cargo") (in home ".cargo/bin")
+                                       (in home "go") (in home "go/pkg")
+                                       (in home "go/pkg/mod")))))
+            (should (= 1 (length (directory-files home nil "\\`old\\.shadowed-"))))))
+      (delete-directory dir t))))
+
+(ert-deftest eglot-trx-sandbox-profile-test-java-options ()
+  "Java is told about the private home, in addition to other options."
+  (should (equal (eglot-trx-sandbox--java-options '("A=1") "/h/a b")
+                 '("JDK_JAVA_OPTIONS=-Duser.home=\"/h/a b\"" "A=1")))
+  (should (equal (eglot-trx-sandbox--java-options
+                  '("JDK_JAVA_OPTIONS=-Xmx1g" "A=1") "/h/\"x")
+                 '("JDK_JAVA_OPTIONS=-Xmx1g -Duser.home='/h/\"x'" "A=1")))
+  (should (equal (eglot-trx-sandbox--java-options '("A=1") "/h/'\"")
+                 '("A=1"))))
+
+(ert-deftest eglot-trx-sandbox-profile-test-seatbelt-mirror ()
+  "Under sandbox-exec, programs find files of the home directory in theirs."
+  (skip-unless (and (eq system-type 'darwin)
+                    (eql 0 (call-process "sandbox-exec" nil nil nil "-p"
+                                         "(version 1)(allow default)" "true"))))
+  (let* ((dir (file-truename (make-temp-file "eglot-trx-test" t)))
+         (real (expand-file-name "real" dir))
+         (project (expand-file-name "project" dir))
+         (eglot-trx-sandbox-home-directory (expand-file-name "homes" dir))
+         (eglot-trx-sandbox-backend 'sandbox-exec)
+         (process-environment (cons (concat "HOME=" real) process-environment)))
+    (unwind-protect
+        (eglot-trx-sandbox-profile-test--with
+            '((test :base general :read (system "~/data") :home "x"
+                    :capabilities (subprocesses)
+                    :environment ("PATH") :accept (hidden-files)))
+          (make-directory (expand-file-name "data" real) t)
+          (make-directory project)
+          (write-region "x" nil (expand-file-name "data/f" real) nil 'silent)
+          (should (equal (eglot-trx-sandbox-profile-test--sh
+                          'test project
+                          "cat \"$HOME/data/f\"" "touch \"$HOME/new\""
+                          "rm \"$HOME/data\""
+                          "mv \"$HOME/data\" \"$HOME/moved\""
+                          "touch \"$HOME/data/g\"")
+                         '("yes" "yes" "no" "no" "no"))))
       (delete-directory dir t))))
 
 (ert-deftest eglot-trx-sandbox-profile-test-support ()
@@ -402,6 +539,24 @@ They run in DIRECTORY, which they can write.  Each is \"yes\" or \"no\"."
                          (eql 0 (call-process cc nil nil nil "main.c"))))
               (should (equal (try 'home (concat cc " main.c -o b && ./b"))
                              '("yes")))))
+          ;; Without subprocesses, programs can still run others in their
+          ;; process, as wrapper scripts do.
+          (pcase-dolist (`(,script ,output)
+                         '(("exec /bin/echo exec" "exec\n")
+                           ("/bin/echo forked; true" "")))
+            (pcase-let ((`(,command . ,process-environment)
+                         (eglot-trx-sandbox-wrap 'language-server
+                                                 (list "sh" "-c" script)
+                                                 :project project)))
+              (with-temp-buffer
+                (setq default-directory "/")
+                (apply #'call-process (car command) nil '(t nil) nil
+                       (cdr command))
+                (should (equal (buffer-string) output)))))
+          ;; Programs that link the LibreSSL of macOS, as rustup does, start
+          ;; without access to the network.
+          (when (and (eq system-type 'darwin) (file-executable-p "/usr/bin/curl"))
+            (should (equal (try 'home "/usr/bin/curl --version") '("yes"))))
           ;; The home directory is kept.
           (should (equal (try 'home "touch ~/x" "test -e ~/x") '("yes" "yes")))
           (should (equal (try 'home "test -e ~/x") '("yes")))

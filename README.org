@@ -14,7 +14,7 @@ needs (respecting ~eglot-ignored-server-capabilities~).
 
 * Setup
 
-Requires Emacs 31.1 and Eglot 1.24 or later.
+Requires Emacs 31.1, Eglot 1.24 or later, and [[https://github.com/travitch/quicksand.el][quicksand]], which provides the sandboxes.
 
 #+begin_src emacs-lisp
 (use-package eglot-trx
@@ -293,13 +293,16 @@ then use only local documentation, ~npm~ only installed packages, and ~pypi~,
 
 ** Sandbox
 
+Sandboxes are those of [[https://github.com/travitch/quicksand.el][quicksand]], whose options are in its customization group,
+~quicksand~; those below are a summary.
+
 HTML is parsed in a separate Emacs process, so that a page exploiting a bug of
 the parser (libxml2) does not get at yours. The process has no network access,
 sees Emacs's installation and system libraries but not your home directory
 (unless Emacs is installed there: then only those directories), and can neither
 write files nor start programs. On Linux, a filter also refuses all system calls
 but the few it needs, so that there is less of the kernel to attack.
-~eglot-trx-sandbox-backend~ chooses how it is confined:
+~quicksand-backend~ chooses how it is confined:
 
 - ~auto~ (default): by operating system, ~bwrap~ on Linux, ~sandbox-exec~ on
   macOS. On Windows there is no sandbox, and a warning says so once per session.
@@ -310,9 +313,9 @@ but the few it needs, so that there is less of the kernel to attack.
 - ~none~: a separate process, but not confined.
 
 If Emacs needs libraries in unusual places to start, add them to
-~eglot-trx-sandbox-extra-paths~. The process is stopped if it takes more than
-~eglot-trx-sandbox-timeout~ seconds (10), and when not used for
-~eglot-trx-sandbox-idle-timeout~ seconds (60).
+~quicksand-extra-paths~. The process is stopped if it takes more than
+~quicksand-elisp-timeout~ seconds (10), and when not used for
+~quicksand-elisp-idle-timeout~ seconds (60).
 
 Pages are downloaded by ~curl~ (7.84 or later) and read from =-javadoc.jar= files
 by ~unzip~, each in a sandbox of its own; see below. Parsing JSON and highlighting
@@ -359,7 +362,7 @@ connects itself, and only URLs are checked.
 ~unzip~ sees only the one archive and system libraries, has no network access, and
 can extract at most ~eglot-trx-unzip-max-size~ bytes (32 MB). A replacement in
 ~eglot-trx-docview-java-unzip-program~ that runs other programs needs changes to the
-profile ~unzip~.
+profile ~eglot-trx-unzip~.
 
 *** Language servers
 
@@ -371,8 +374,8 @@ macros. ~eglot-trx-sandbox-mode~ makes Eglot run them in a sandbox, too:
 #+end_src
 
 This covers ty, zuban, rust-analyzer, jdtls, the TypeScript 7 server, clangd,
-gopls and stratalsp, each with a profile of that name (~typescript~ for the
-TypeScript server), as listed in ~eglot-trx-sandbox-servers~. Remove a server
+gopls and stratalsp, each with a profile of that name with the prefix
+~eglot-trx-~ (~eglot-trx-typescript~ for the TypeScript server), as listed in ~eglot-trx-sandbox-servers~. Remove a server
 from it to run it as usual. That is also how all others run, and those on remote
 machines. The mode is for servers started from then on (=M-x eglot-reconnect=
 restarts one); =M-x eglot-trx-status= shows the profile of the current one. If the
@@ -386,7 +389,7 @@ sandbox does not work, the servers in the list do not start. A server
   cannot download any: run ~cargo fetch~, ~go mod download~ or the like yourself.
 - sees nothing else of your home directory than toolchains and downloaded
   dependencies, without credentials. It has a home directory of its own for each
-  project, in ~eglot-trx-sandbox-home-directory~, where it finds what it may read
+  project, in ~quicksand-home-directory~, where it finds what it may read
   of yours by the same names, such as =~/.cargo/registry=: bubblewrap mounts them
   there, and on macOS there are symbolic links to them. Caches are there, so servers
   index projects again the first time; delete the directory to free the space.
@@ -408,14 +411,14 @@ members; to avoid that, use a file that only the main directory has, such as an
 empty =.project-root=.
 
 Other files that a server needs, whatever the project, can have an entry
-in ~eglot-trx-sandbox-profiles~:
+in ~quicksand-profiles~:
 
 #+begin_src emacs-lisp
-(setq eglot-trx-sandbox-profiles
-      '((rust-analyzer :read ("~/src/shared-crates"))
-        (gopls :environment ("GOFLAGS=-tags=integration"))
+(setq quicksand-profiles
+      '((eglot-trx-rust-analyzer :read ("~/src/shared-crates"))
+        (eglot-trx-gopls :environment ("GOFLAGS=-tags=integration"))
         ;; Let Gradle download, and share its cache.
-        (jdtls :network outbound :write ("~/.gradle/caches" "~/.gradle/wrapper"))))
+        (eglot-trx-jdtls :network outbound :write ("~/.gradle/caches" "~/.gradle/wrapper"))))
 #+end_src
 
 Be careful with ~:network~ and ~:write~: together with the project's code, the
@@ -423,23 +426,25 @@ former lets it be sent elsewhere, and what is written to a shared cache is used
 outside of the sandbox.
 
 With the mode, two commands that Emacs itself runs are in a sandbox, too: ~go doc~,
-for the documentation view, with the profile ~go-doc~ (that of gopls, with any
-changes you made to it), and stratalsp's dumps, with ~stratalsp-dump~, which can
+for the documentation view, with the profile ~eglot-trx-go-doc~ (that of gopls, with any
+changes you made to it), and stratalsp's dumps, with ~eglot-trx-stratalsp-dump~, which can
 read only the text dumped. ~go doc~ then cannot download modules, and says if
 one is missing. Other commands, such as tests started from a code lens, are not
 in the sandbox.
 
 *** Profiles
 
-What a sandboxed process may do is a profile: ~html-parser~, ~downloader~, ~unzip~,
-those of the language servers and commands above, and ~language-server~, which
-these inherit from.
-~eglot-trx-sandbox-profiles~ changes profiles and adds new ones, which mean the
+What a sandboxed process may do is a profile: ~eglot-trx-html-parser~ (which
+inherits quicksand's ~emacs~), ~eglot-trx-downloader~, ~eglot-trx-unzip~, those
+of the language servers and commands above, and ~eglot-trx-language-server~,
+which these inherit from. Profile names are shared by all packages that use
+quicksand, hence the prefix.
+~quicksand-profiles~ changes profiles and adds new ones, which mean the
 same on Linux and macOS. This adds one for another server:
 
 #+begin_src emacs-lisp
-(setq eglot-trx-sandbox-profiles
-      '((lua :inherit language-server
+(setq quicksand-profiles
+      '((lua :inherit eglot-trx-language-server
              :home "lua"
              :read ("~/.luarocks" (env "LUA_PATH_DIR" nil))
              :capabilities (subprocesses))))
@@ -447,7 +452,7 @@ same on Linux and macOS. This adds one for another server:
 #+end_src
 
 - ~:capabilities~ are ~subprocesses~, ~jit~, ~debug~ and ~nested-sandbox~.
-  ~language-server~ has none of them.
+  ~eglot-trx-language-server~ has none of them.
 - ~:project~, the access to the project, is ~nil~, ~read~ or ~write~.
 - ~:network~ is ~nil~, ~loopback~, ~outbound~, ~full~ or ~relay~: no network, but one
   Unix socket, whose other end decides what can be reached.
@@ -463,15 +468,15 @@ same on Linux and macOS. This adds one for another server:
   the systems.
 
 The systems differ in what they can enforce.
-~M-x eglot-trx-sandbox-describe-profile~ shows how each setting of a profile
+~M-x quicksand-describe-profile~ shows how each setting of a profile
 fares on yours: for instance, bubblewrap cannot allow only outgoing connections, and macOS
 can neither limit memory nor hide the names of files. If a profile's restriction
 is not enforced, there is a warning, or an error if the profile has ~:strict t~,
 unless it is listed in ~:accept~. If a capability is not available, as
 ~nested-sandbox~ on macOS, the program does not run.
 
-~C-h f eglot-trx-sandbox-define-profile~ has the details. ~eglot-trx-sandbox-wrap~
-returns the command running a program with a profile, and ~eglot-trx-sandbox-run~
+~C-h f quicksand-define-profile~ has the details. quicksand's ~quicksand-wrap~
+returns the command running a program with a profile, and ~quicksand-run~
 runs one and collects its output. System calls are filtered
 with ~bwrap~ only, on x86-64, AArch64 and 64-bit RISC-V.
 

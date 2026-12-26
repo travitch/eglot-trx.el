@@ -14,17 +14,17 @@
 (ert-deftest eglot-trx-sandbox-eglot-test-servers ()
   "Servers are recognized by their commands."
   (pcase-dolist (`(,command ,profile)
-                 '((("rust-analyzer") rust-analyzer)
-                   (("rustup" "run" "stable" "rust-analyzer") rust-analyzer)
-                   (("/opt/bin/gopls" "-remote=auto") gopls)
-                   (("clangd-19" "--log=error") clangd)
-                   (("ty" "server") ty) (("uvx" "ty" "server") ty)
-                   (("ty" "check") nil) (("zuban" "server") zuban)
-                   (("tsc" "--lsp" "--stdio") typescript)
+                 '((("rust-analyzer") eglot-trx-rust-analyzer)
+                   (("rustup" "run" "stable" "rust-analyzer") eglot-trx-rust-analyzer)
+                   (("/opt/bin/gopls" "-remote=auto") eglot-trx-gopls)
+                   (("clangd-19" "--log=error") eglot-trx-clangd)
+                   (("ty" "server") eglot-trx-ty) (("uvx" "ty" "server") eglot-trx-ty)
+                   (("ty" "check") nil) (("zuban" "server") eglot-trx-zuban)
+                   (("tsc" "--lsp" "--stdio") eglot-trx-typescript)
                    (("tsc" "--watch") nil)
-                   (("jdtls" "-data" "x") jdtls)
-                   (("java" "-jar" "/x/org.eclipse.equinox.launcher_1.7.jar") jdtls)
-                   (("stratalsp") stratalsp)
+                   (("jdtls" "-data" "x") eglot-trx-jdtls)
+                   (("java" "-jar" "/x/org.eclipse.equinox.launcher_1.7.jar") eglot-trx-jdtls)
+                   (("stratalsp") eglot-trx-stratalsp)
                    (("pylsp") nil) (("my-gopls") nil)))
     (should (eq profile (eglot-trx-sandbox-server-profile command))))
   (let ((eglot-trx-sandbox-servers nil))
@@ -32,28 +32,28 @@
 
 (ert-deftest eglot-trx-sandbox-eglot-test-profiles ()
   "There is a valid profile for each server, without undue access."
-  (let ((eglot-trx-sandbox-profiles nil))
+  (let ((quicksand-profiles nil))
     (pcase-dolist (`(,name . ,_) eglot-trx-sandbox-servers)
       (ert-info ((symbol-name name))
-        (let ((profile (eglot-trx-sandbox-profile name)))
+        (let ((profile (quicksand-profile name)))
           ;; All that is not enforced is accepted.
           (dolist (backend '(bwrap sandbox-exec))
             (when (and (or (eq backend 'sandbox-exec) (executable-find "bwrap"))
-                       (eglot-trx-seccomp-architecture)
+                       (quicksand-seccomp-architecture)
                        ;; On macOS, programs can connect to others there.
-                       (not (and (eq backend 'sandbox-exec) (eq name 'jdtls))))
+                       (not (and (eq backend 'sandbox-exec) (eq name 'eglot-trx-jdtls))))
               (cl-letf (((symbol-function 'display-warning)
                          (lambda (_ message &rest _) (ert-fail message))))
-                (eglot-trx-sandbox--check-support name profile backend))))
+                (quicksand--check-support name profile backend))))
           (should (plist-get profile :home))
           (should (memq (plist-get profile :network) '(nil loopback)))
           (should (eq (plist-get profile :project)
-                      (if (eq name 'jdtls) 'write 'read)))
+                      (if (eq name 'eglot-trx-jdtls) 'write 'read)))
           ;; Directories known to have credentials.
           (let ((process-environment (cons "HOME=/h" process-environment)))
             (setenv "CARGO_HOME") (setenv "GOPATH")
-            (dolist (path (eglot-trx-sandbox--expand-paths
-                           (eglot-trx-sandbox--resolve-paths
+            (dolist (path (quicksand--expand-paths
+                           (quicksand--resolve-paths
                             (append (plist-get profile :read)
                                     (plist-get profile :write))
                             nil nil)
@@ -69,9 +69,9 @@
   "Eglot gets sandboxed commands, which are still recognized."
   (let ((was-on eglot-trx-sandbox-mode)
         (eglot-withhold-process-id nil)
-        (eglot-trx-sandbox-backend 'bwrap)
+        (quicksand-backend 'bwrap)
         (default-directory "/p/"))
-    (cl-letf (((symbol-function 'eglot-trx-sandbox-command)
+    (cl-letf (((symbol-function 'quicksand-command)
                (lambda (name command &rest args)
                  (should (equal args '(:project "/p/" :external nil)))
                  `("env" ,(symbol-name name) "/x/ty" "server" ,@command)))
@@ -80,7 +80,7 @@
           (progn
             (eglot-trx-sandbox-mode 1)
             (let ((command (eglot--cmd '("gopls" "serve"))))
-              (should (equal command '("env" "gopls" "/x/ty" "server"
+              (should (equal command '("env" "eglot-trx-gopls" "/x/ty" "server"
                                        "gopls" "serve")))
               (should eglot-withhold-process-id)
               (cl-letf (((symbol-function 'process-command)
@@ -93,7 +93,7 @@
             ;; Other servers, and those elsewhere.
             (setq eglot-withhold-process-id nil)
             (should (equal (eglot--cmd '("pylsp")) '("pylsp")))
-            (let ((eglot-trx-sandbox-backend 'none))
+            (let ((quicksand-backend 'none))
               (should (equal (eglot--cmd '("gopls")) '("gopls"))))
             (let ((default-directory "/ssh:host:/p/"))
               (should (string-search "gopls"
@@ -110,10 +110,10 @@
 
 (ert-deftest eglot-trx-sandbox-eglot-test-project ()
   "Servers get the directories that project.el says a project has."
-  (let ((eglot-trx-sandbox-backend 'bwrap)
+  (let ((quicksand-backend 'bwrap)
         (default-directory "/p/")
         arguments)
-    (cl-letf (((symbol-function 'eglot-trx-sandbox-command)
+    (cl-letf (((symbol-function 'quicksand-command)
                (lambda (_ command &rest args) (setq arguments args) command)))
       (eglot-trx-sandbox--eglot-connect
        (lambda (_modes project &rest _)
@@ -125,37 +125,37 @@
 
 (ert-deftest eglot-trx-sandbox-eglot-test-tool-command ()
   "Commands besides servers are sandboxed if the mode is on."
-  (let ((eglot-trx-sandbox-backend 'bwrap)
+  (let ((quicksand-backend 'bwrap)
         (eglot-trx-sandbox-mode t)
         (project-find-functions (list (lambda (_) '(eglot-trx-test))))
         (default-directory "/p/sub/")
         arguments)
-    (cl-letf (((symbol-function 'eglot-trx-sandbox-command)
+    (cl-letf (((symbol-function 'quicksand-command)
                (lambda (&rest args) (setq arguments args) '("env" "x"))))
-      (let ((command (eglot-trx-sandbox-tool-command 'go-doc '("go" "doc"))))
+      (let ((command (eglot-trx-sandbox-tool-command 'eglot-trx-go-doc '("go" "doc"))))
         (should (equal command '("env" "x")))
         (should (equal (eglot-trx--command-sandbox command)
-                       '(go-doc "go" "doc"))))
-      (should (equal arguments '(go-doc ("go" "doc") :project "/p/"
+                       '(eglot-trx-go-doc "go" "doc"))))
+      (should (equal arguments '(eglot-trx-go-doc ("go" "doc") :project "/p/"
                                         :external ("/lib/")
                                         :directory "/p/sub/")))
-      (eglot-trx-sandbox-tool-command 'stratalsp-dump '("s"))
-      (should (equal arguments '(stratalsp-dump ("s"))))
+      (eglot-trx-sandbox-tool-command 'eglot-trx-stratalsp-dump '("s"))
+      (should (equal arguments '(eglot-trx-stratalsp-dump ("s"))))
       (setq arguments nil)
       (let ((default-directory "/ssh:host:/p/"))
-        (should (equal (eglot-trx-sandbox-tool-command 'go-doc '("go")) '("go"))))
-      (let ((eglot-trx-sandbox-backend 'none))
-        (should (equal (eglot-trx-sandbox-tool-command 'go-doc '("go")) '("go"))))
+        (should (equal (eglot-trx-sandbox-tool-command 'eglot-trx-go-doc '("go")) '("go"))))
+      (let ((quicksand-backend 'none))
+        (should (equal (eglot-trx-sandbox-tool-command 'eglot-trx-go-doc '("go")) '("go"))))
       (let ((eglot-trx-sandbox-mode nil))
-        (should (equal (eglot-trx-sandbox-tool-command 'go-doc '("go")) '("go"))))
+        (should (equal (eglot-trx-sandbox-tool-command 'eglot-trx-go-doc '("go")) '("go"))))
       (should-not arguments))))
 
 (ert-deftest eglot-trx-sandbox-eglot-test-tool-profiles ()
   "Commands follow changes to their servers' profiles, and see no more."
-  (let ((eglot-trx-sandbox-profiles '((gopls :read ("/x")))))
-    (should (member "/x" (plist-get (eglot-trx-sandbox-profile 'go-doc) :read)))
-    (should-not (plist-get (eglot-trx-sandbox-profile 'go-doc) :network))
-    (should-not (plist-get (eglot-trx-sandbox-profile 'stratalsp-dump) :project))))
+  (let ((quicksand-profiles '((eglot-trx-gopls :read ("/x")))))
+    (should (member "/x" (plist-get (quicksand-profile 'eglot-trx-go-doc) :read)))
+    (should-not (plist-get (quicksand-profile 'eglot-trx-go-doc) :network))
+    (should-not (plist-get (quicksand-profile 'eglot-trx-stratalsp-dump) :project))))
 
 (ert-deftest eglot-trx-sandbox-eglot-test-cargo-lock ()
   "Cargo.lock exists for crates only, and is not somewhere else."

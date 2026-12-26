@@ -10,7 +10,7 @@
 (require 'ert)
 (require 'cl-lib)
 (require 'eglot-trx-download)
-(require 'eglot-trx-sandbox-test)
+(require 'eglot-trx-sandbox-helpers)
 
 ;;;; The policy
 
@@ -107,19 +107,19 @@
 
 (ert-deftest eglot-trx-download-test-profile ()
   "The profile has no network but the relay, and writes nothing."
-  (let ((eglot-trx-sandbox-profiles nil))
-    (let ((profile (eglot-trx-sandbox-profile 'downloader)))
+  (let ((quicksand-profiles nil))
+    (let ((profile (quicksand-profile 'eglot-trx-downloader)))
       (should (eq 'minimal (plist-get profile :base)))
       (should (eq 'relay (plist-get profile :network)))
       (dolist (property '(:write :capabilities :home :tmp :project))
         (should-not (plist-get profile property)))
       (dolist (backend '(bwrap sandbox-exec))
-        (when (and (executable-find "bwrap") (eglot-trx-seccomp-architecture))
+        (when (and (executable-find "bwrap") (quicksand-seccomp-architecture))
           (cl-letf (((symbol-function 'display-warning)
                      (lambda (_ message &rest _) (ert-fail message))))
-            (dolist (name '(downloader unzip))
-              (eglot-trx-sandbox--check-support
-               name (eglot-trx-sandbox-profile name) backend))))))))
+            (dolist (name '(eglot-trx-downloader eglot-trx-unzip))
+              (quicksand--check-support
+               name (quicksand-profile name) backend))))))))
 
 ;;;; Downloading
 
@@ -169,14 +169,14 @@ Then check that nothing is left behind."
            ;; The server's own connections may end later.
            (eglot-trx-sandbox-test--wait
             (lambda () (<= (length (process-list)) before)))
-           (should-not eglot-trx-sandbox-run--runs)
+           (should-not quicksand-run--runs)
            (should-not (cl-some (lambda (p)
                                   (string-search "download" (process-name p)))
                                 (process-list)))
-           (should-not (and eglot-trx-sandbox--session-directory
-                            (directory-files eglot-trx-sandbox--session-directory
+           (should-not (and quicksand--session-directory
+                            (directory-files quicksand--session-directory
                                              nil "\\`r"))))
-       (eglot-trx-sandbox-run-stop-all)
+       (quicksand-run-stop-all)
        (dolist (p (process-list))
          (when (string-prefix-p "eglot-trx-test" (process-name p))
            (delete-process p))))))
@@ -279,20 +279,20 @@ Then check that nothing is left behind."
 (ert-deftest eglot-trx-download-test-unconfined ()
   "Downloading with curl unconfined."
   (skip-unless (eglot-trx-download-test--curl-p))
-  (let ((eglot-trx-sandbox-backend 'none))
+  (let ((quicksand-backend 'none))
     (eglot-trx-download-test--check)))
 
 (ert-deftest eglot-trx-download-test-sandboxed ()
   "Downloading with curl in the sandbox."
   (skip-unless (and (eglot-trx-sandbox-test--works-p)
                     (eglot-trx-download-test--curl-p)))
-  (let ((eglot-trx-sandbox-backend 'auto))
+  (let ((quicksand-backend 'auto))
     (eglot-trx-download-test--check)))
 
 (ert-deftest eglot-trx-download-test-direct ()
   "Without Unix sockets, curl connects itself."
   (skip-unless (executable-find "curl"))
-  (let ((eglot-trx-sandbox-backend 'none))
+  (let ((quicksand-backend 'none))
     (cl-letf (((symbol-function 'eglot-trx-download--relayed-p) #'ignore))
       (eglot-trx-download-test--with server
           (lambda (_) (eglot-trx-download-test--response "200 OK" nil "x"))
@@ -303,7 +303,7 @@ Then check that nothing is left behind."
   "Whatever curl is told, it reaches nothing but the endpoint."
   (skip-unless (and (eglot-trx-sandbox-test--works-p)
                     (eglot-trx-download-test--curl-p)))
-  (let ((eglot-trx-sandbox-backend 'auto) (requests 0)
+  (let ((quicksand-backend 'auto) (requests 0)
         (config (symbol-function 'eglot-trx-download--curl-config))
         (secret (file-truename (make-temp-file "eglot-trx-secret"))))
     (unwind-protect
@@ -349,7 +349,7 @@ Then check that nothing is left behind."
 (ert-deftest eglot-trx-download-test-address ()
   "Names of private addresses are refused before anything is sent."
   (skip-unless (eglot-trx-download-test--curl-p))
-  (let ((eglot-trx-sandbox-backend 'none) (received nil)
+  (let ((quicksand-backend 'none) (received nil)
         (refusal (symbol-function 'eglot-trx-download--refusal)))
     (eglot-trx-download-test--with server
         (lambda (path) (push path received) nil)
@@ -367,7 +367,7 @@ Then check that nothing is left behind."
 (ert-deftest eglot-trx-download-test-unknown-host ()
   "A host without an address is an error at once, not after the timeout."
   (skip-unless (eglot-trx-download-test--curl-p))
-  (let ((eglot-trx-sandbox-backend 'none) (start (float-time)) result)
+  (let ((quicksand-backend 'none) (start (float-time)) result)
     (eglot-trx-download "https://no-such-host.invalid/"
                         (lambda (&rest args) (setq result args))
                         :timeout 20)
@@ -380,7 +380,7 @@ Then check that nothing is left behind."
 (ert-deftest eglot-trx-download-test-cancel ()
   "Cancelled downloads leave nothing behind, and do not call back."
   (skip-unless (eglot-trx-download-test--curl-p))
-  (let ((eglot-trx-sandbox-backend 'none) (requests 0) (called nil))
+  (let ((quicksand-backend 'none) (requests 0) (called nil))
     (eglot-trx-download-test--with server (lambda (_) (cl-incf requests) nil)
       (dolist (wait '(nil t))
         (setq requests 0)
@@ -401,7 +401,7 @@ Then check that nothing is left behind."
   (skip-unless (executable-find "sh"))
   (let* ((eglot-trx-download-program "eglot-trx-no-curl")
          (eglot-trx-download--checked nil)
-         (eglot-trx-sandbox-backend 'none)
+         (quicksand-backend 'none)
          (dir (make-temp-file "eglot-trx-test" t))
          (program (expand-file-name "curl" dir)))
     (cl-flet ((get () (eglot-trx-download-test--get "https://name.invalid/")))
@@ -428,7 +428,7 @@ Then check that nothing is left behind."
   (let* ((dir (file-name-as-directory
                (file-truename (make-temp-file "eglot-trx-test" t))))
          (default-directory dir)
-         (eglot-trx-sandbox-backend 'auto)
+         (quicksand-backend 'auto)
          (free (make-network-process :name "free" :server t :service t :noquery t
                                      :host "127.0.0.1" :family 'ipv4))
          (port (process-contact free :service))

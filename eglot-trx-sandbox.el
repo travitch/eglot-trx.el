@@ -21,282 +21,47 @@
 
 ;; Parsers written in C, such as libxml2, are not something to run on
 ;; web pages in the Emacs one works in.  `eglot-trx-sandbox-parse-html'
-;; runs them in a subprocess instead: a batch Emacs running
-;; eglot-trx-sandbox-worker.el, confined by the profile `html-parser' of
-;; eglot-trx-sandbox-profile.el.  It has no network access, can read
-;; Emacs's installation and system libraries, but not the home
-;; directory, and can neither write files nor start programs.  It gets
-;; its input in a temporary directory of its own, and answers on its
-;; standard output.
+;; runs them in a subprocess instead: a batch Emacs, managed by
+;; quicksand-elisp.el, that calls the function of
+;; eglot-trx-sandbox-worker.el, confined by the sandbox profile
+;; `eglot-trx-html-parser'.  That is the profile `emacs' of quicksand:
+;; it has no network access, can read Emacs's installation and system
+;; libraries, but not the home directory, and can neither write files
+;; nor start programs.
 ;;
-;; The subprocess is started when needed and reused, but not for long,
-;; so that a page that takes it over cannot tamper with many others.
-;; What it answers is not trusted either: answers are JSON, bounded in
-;; size, and checked.  They are never read with `read', since strings
-;; read could have text properties, such as `display' properties with
-;; code that Emacs evaluates when showing them.
+;; What it answers is JSON, bounded in size, and checked here.
+;;
+;; This file also has the customization group of eglot-trx's sandboxes.
+;; How they are confined, and the profiles, are quicksand's to say: see
+;; the group `quicksand'.
 
 ;;; Code:
 
 (require 'cl-lib)
-(require 'subr-x)
-(require 'eglot-trx-sandbox-profile)
+(require 'quicksand-elisp)
 
-(defcustom eglot-trx-sandbox-timeout 10
-  "Seconds after which the process is killed if it has not answered."
-  :type 'number
-  :group 'eglot-trx-sandbox)
+(defgroup eglot-trx-sandbox nil
+  "Running programs, and parsing untrusted data, in a sandbox.
+See also the group `quicksand', which confines them."
+  :group 'eglot-trx
+  :prefix "eglot-trx-sandbox-")
 
-(defcustom eglot-trx-sandbox-idle-timeout 60
-  "Seconds after which the process is stopped if it is not used."
-  :type 'number
-  :group 'eglot-trx-sandbox)
+(quicksand-define-profile 'eglot-trx-html-parser
+  :inherit 'emacs)
 
-(defconst eglot-trx-sandbox--max-requests 20
-  "The number of requests after which the process is replaced.")
-
-(defconst eglot-trx-sandbox--max-answer (* 64 1024 1024)
-  "The size in bytes of the largest answer accepted.")
-
-(defun eglot-trx-sandbox--worker-file ()
-  "Return the file with the program of the process."
-  (or (locate-library "eglot-trx-sandbox-worker")
-      (error "Cannot find eglot-trx-sandbox-worker.el")))
-
-(defun eglot-trx-sandbox--command (directory)
-  "Return the command running the process, and its environment, as a cons.
-DIRECTORY is that of its input."
-  (let ((worker (file-truename (eglot-trx-sandbox--worker-file))))
-    (eglot-trx-sandbox-wrap
-     'html-parser
-     (list (eglot-trx-sandbox--emacs) "-Q" "--batch"
-           ;; Compiling would need to run and write other things.
-           "--eval" "(setq native-comp-jit-compilation nil)"
-           "-l" worker "-f" "eglot-trx-sandbox-worker-main")
-     :read (list worker directory))))
-
-;;;; The process
-
-(cl-defstruct (eglot-trx-sandbox--request
-               (:constructor eglot-trx-sandbox--make-request)
-               (:copier nil))
-  "A call of a function of eglot-trx-sandbox-worker.el."
-  function argument done)
-
-(defvar eglot-trx-sandbox--process nil
-  "The process, or nil.")
-
-(defvar eglot-trx-sandbox--current nil
-  "The request that the process is answering, or nil.")
-
-(defvar eglot-trx-sandbox--queue nil
-  "The requests not yet sent, oldest first.")
-
-(defvar eglot-trx-sandbox--timer nil
-  "Timer for the end of the current request, or of the idle process.")
-
-(defun eglot-trx-sandbox--set-timer (seconds function)
-  "Call FUNCTION in SECONDS, instead of what was planned.
-SECONDS nil plans nothing."
-  (when eglot-trx-sandbox--timer
-    (cancel-timer eglot-trx-sandbox--timer))
-  (setq eglot-trx-sandbox--timer
-        (and seconds (run-with-timer seconds nil function))))
-
-(defun eglot-trx-sandbox--start (backend)
-  "Start and return the process, confined by BACKEND."
-  (let* ((directory (file-truename (make-temp-file "eglot-trx-sandbox" t)))
-         (default-directory (if (eq backend 'none) temporary-file-directory "/"))
-         (errors (generate-new-buffer " *eglot-trx-sandbox errors*" t))
-         (process (condition-case err
-                      (pcase-let ((`(,command . ,process-environment)
-                                   (eglot-trx-sandbox--command directory)))
-                        (make-process :name "eglot-trx-sandbox"
-                                      :command command
-                                      :coding 'binary
-                                      :connection-type 'pipe
-                                      :noquery t
-                                      :stderr errors
-                                      :filter #'eglot-trx-sandbox--filter
-                                      :sentinel #'eglot-trx-sandbox--sentinel))
-                    (error (delete-directory directory t)
-                           (kill-buffer errors)
-                           (signal (car err) (cdr err))))))
-    (when-let* ((pipe (get-buffer-process errors)))
-      (set-process-query-on-exit-flag pipe nil)
-      (set-process-filter pipe #'eglot-trx-sandbox--errors-filter)
-      (set-process-sentinel pipe #'ignore))
-    (add-hook 'kill-emacs-hook #'eglot-trx-sandbox--stop)
-    (process-put process :directory directory)
-    (process-put process :errors errors)
-    (process-put process :backend backend)
-    (process-put process :requests 0)
-    (setq eglot-trx-sandbox--process process)))
-
-(defun eglot-trx-sandbox--errors-filter (pipe string)
-  "Keep the end of the error output STRING of the process, from PIPE."
-  (when (buffer-live-p (process-buffer pipe))
-    (with-current-buffer (process-buffer pipe)
-      (goto-char (point-max))
-      (insert string)
-      (delete-region (point-min) (max (point-min) (- (point-max) 1000))))))
-
-(defun eglot-trx-sandbox--stop ()
-  "Stop the process, if any, leaving the current request alone."
-  (when-let* ((process eglot-trx-sandbox--process))
-    (setq eglot-trx-sandbox--process nil)
-    (set-process-sentinel process #'ignore)
-    (delete-process process)
-    (ignore-errors (delete-directory (process-get process :directory) t))
-    (let ((errors (process-get process :errors)))
-      (when (buffer-live-p errors)
-        (when-let* ((pipe (get-buffer-process errors)))
-          (delete-process pipe))
-        (kill-buffer errors)))))
-
-(defun eglot-trx-sandbox--live-process ()
-  "Return the process, starting or replacing it if needed."
-  (let ((backend (eglot-trx-sandbox--backend))
-        (process eglot-trx-sandbox--process))
-    (if (and process (process-live-p process)
-             (eq backend (process-get process :backend))
-             (< (process-get process :requests)
-                eglot-trx-sandbox--max-requests))
-        process
-      (eglot-trx-sandbox--stop)
-      (eglot-trx-sandbox--start backend))))
-
-(defun eglot-trx-sandbox--failure (process what)
-  "Return a message saying that WHAT happened to PROCESS, and why."
-  (let ((errors (process-get process :errors)))
-    (when-let* ((pipe (and (buffer-live-p errors) (get-buffer-process errors))))
-      (cl-loop repeat 10 while (accept-process-output pipe 0.05)))
-    (format "The sandboxed parser (%s) %s: %s"
-            (process-get process :backend) what
-            (or (and (buffer-live-p errors)
-                     (with-current-buffer errors
-                       (car (last (split-string (buffer-string) "\n" t)))))
-                (format "%s %s" (process-status process)
-                        (process-exit-status process))))))
-
-(defun eglot-trx-sandbox--write-argument (process argument)
-  "Write the string ARGUMENT to a file for PROCESS, and return its name."
-  (let ((file (expand-file-name "argument" (process-get process :directory)))
-        (coding-system-for-write 'utf-8-unix)
-        (write-region-inhibit-fsync t))
-    (write-region argument nil file nil 'silent)
-    file))
-
-(defun eglot-trx-sandbox--finish (request status value)
-  "Answer REQUEST, if it is the current one, with STATUS and VALUE.
-Then go on with the next one."
-  (when (and request (eq request eglot-trx-sandbox--current))
-    (setq eglot-trx-sandbox--current nil)
-    (eglot-trx-sandbox--set-timer (and eglot-trx-sandbox--process
-                                       eglot-trx-sandbox-idle-timeout)
-                                  #'eglot-trx-sandbox--stop)
-    (with-demoted-errors "eglot-trx-sandbox: %S"
-      (funcall (eglot-trx-sandbox--request-done request) status value))
-    (eglot-trx-sandbox--next)))
-
-(defun eglot-trx-sandbox--fail (message)
-  "Stop the process and fail the current request with MESSAGE."
-  (eglot-trx-sandbox--stop)
-  (eglot-trx-sandbox--finish eglot-trx-sandbox--current 'error message))
-
-(defun eglot-trx-sandbox--next ()
-  "Send the next request, unless the process is busy."
-  (when-let* (((null eglot-trx-sandbox--current))
-              (request (pop eglot-trx-sandbox--queue)))
-    (setq eglot-trx-sandbox--current request)
-    (condition-case err
-        (let ((process (eglot-trx-sandbox--live-process)))
-          (cl-incf (process-get process :requests))
-          (process-put process :chunks nil)
-          (process-put process :size 0)
-          (eglot-trx-sandbox--set-timer
-           eglot-trx-sandbox-timeout
-           (lambda ()
-             (eglot-trx-sandbox--fail
-              (format "The sandboxed parser took more than %s seconds"
-                      eglot-trx-sandbox-timeout))))
-          (condition-case err
-              (process-send-string
-               process
-               (concat (eglot-trx-sandbox--request-function request) " "
-                       (encode-coding-string
-                        (eglot-trx-sandbox--write-argument
-                         process (eglot-trx-sandbox--request-argument request))
-                        'utf-8)
-                       "\n"))
-            (error
-             ;; If it ended, say why, unless the sentinel did.
-             (if (process-live-p process)
-                 (signal (car err) (cdr err))
-               (when (eq request eglot-trx-sandbox--current)
-                 (eglot-trx-sandbox--fail
-                  (eglot-trx-sandbox--failure process "ended")))))))
-      (error
-       (when (eq request eglot-trx-sandbox--current)
-         (eglot-trx-sandbox--fail (error-message-string err)))))))
-
-(defun eglot-trx-sandbox--filter (process string)
-  "Collect the output STRING of PROCESS, and handle complete answers."
-  (when (eq process eglot-trx-sandbox--process)
-    (cond
-     ;; It has nothing to say unasked.
-     ((null eglot-trx-sandbox--current) (eglot-trx-sandbox--stop))
-     ((> (cl-incf (process-get process :size) (length string))
-         eglot-trx-sandbox--max-answer)
-      (eglot-trx-sandbox--fail "The sandboxed parser's answer is too large"))
-     (t
-      (push string (process-get process :chunks))
-      (when (string-suffix-p "\n" string)
-        (let ((answer (apply #'concat (nreverse (process-get process :chunks)))))
-          (process-put process :chunks nil)
-          (pcase (condition-case nil
-                     (json-parse-string answer :object-type 'plist)
-                   (error 'malformed))
-            ('malformed
-             (eglot-trx-sandbox--fail
-              (eglot-trx-sandbox--failure process "gave a malformed answer")))
-            (`(:error ,(and message (pred stringp)))
-             (eglot-trx-sandbox--finish eglot-trx-sandbox--current
-                                        'error message))
-            (value
-             (eglot-trx-sandbox--finish eglot-trx-sandbox--current
-                                        'ok value)))))))))
-
-(defun eglot-trx-sandbox--sentinel (process _event)
-  "Fail the current request if PROCESS ended."
-  (when (and (eq process eglot-trx-sandbox--process)
-             (not (process-live-p process)))
-    (eglot-trx-sandbox--fail (eglot-trx-sandbox--failure process "ended"))))
-
-(defun eglot-trx-sandbox-call (function argument done)
-  "Call FUNCTION with the string ARGUMENT in the sandboxed process.
-FUNCTION is a name in `eglot-trx-sandbox-worker--functions'.  Then call
-DONE with STATUS and VALUE: `ok' and the function's value, made of JSON
-types, which must be checked since the process is not to be trusted, or
-`error' and a message.  If the process cannot be started, DONE is
-called at once.
-
-Return a function that withdraws the request if it was not sent to the
-process yet; otherwise it does nothing, and DONE is still called."
-  (let ((request (eglot-trx-sandbox--make-request
-                  :function function :argument argument :done done)))
-    (setq eglot-trx-sandbox--queue
-          (nconc eglot-trx-sandbox--queue (list request)))
-    (eglot-trx-sandbox--next)
-    (lambda ()
-      (setq eglot-trx-sandbox--queue
-            (delq request eglot-trx-sandbox--queue)))))
+(defvar eglot-trx-sandbox--parser
+  (quicksand-make-worker
+   :name "html-parser"
+   :profile 'eglot-trx-html-parser
+   :load '("eglot-trx-sandbox-worker")
+   :functions '(("parse-html" . eglot-trx-sandbox-worker-parse-html)))
+  "The worker parsing HTML.")
 
 ;;;; HTML
 
 (defun eglot-trx-sandbox--decode-dom (tokens)
   "Return the DOM represented by the vector TOKENS, or signal an error.
-See `eglot-trx-sandbox-worker--parse-html' for the representation."
+See `eglot-trx-sandbox-worker-parse-html' for the representation."
   (let ((i 0) (root nil)
         ;; The open elements, innermost first, each (MISSING . REVERSED):
         ;; the number of children to come, and the node so far, reversed.
@@ -337,10 +102,10 @@ See `eglot-trx-sandbox-worker--parse-html' for the representation."
 (defun eglot-trx-sandbox-parse-html (html done)
   "Parse the string HTML in the sandboxed process, then call DONE.
 DONE gets `ok' and the DOM, as `libxml-parse-html-region' returns it,
-or `error' and a message.  Return a function as
-`eglot-trx-sandbox-call' does."
-  (eglot-trx-sandbox-call
-   "parse-html" html
+or `error' and a message.  Return a function as `quicksand-call'
+does."
+  (quicksand-call
+   eglot-trx-sandbox--parser "parse-html" html
    (lambda (status value)
      (when (eq status 'ok)
        (condition-case nil

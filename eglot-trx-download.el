@@ -21,8 +21,8 @@
 
 ;; `eglot-trx-download' fetches a URL with curl, which handles TLS, HTTP
 ;; and compression: data that servers control.  curl is confined by the
-;; sandbox profile `downloader': it can neither write files nor start
-;; programs, and sees no files but the system's libraries and certificates.
+;; sandbox profile `eglot-trx-downloader': it can neither write files
+;; nor start programs, and sees no files but the system's libraries and certificates.
 ;;
 ;; Access to the network is controlled by a relay in Emacs, a proxy.  We
 ;; want to choose the endpoints that can be reached, and the sandbox alone
@@ -57,7 +57,7 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'url-util)
-(require 'eglot-trx-sandbox-run)
+(require 'quicksand-run)
 
 (defgroup eglot-trx-download nil
   "Downloading with curl in a sandbox."
@@ -97,7 +97,7 @@ unencrypted HTTP and other ports than 443 are allowed."
 (defconst eglot-trx-download--max-url 8192
   "The length of the longest URL accepted.")
 
-(eglot-trx-sandbox-define-profile 'downloader
+(quicksand-define-profile 'eglot-trx-downloader
   :base 'minimal
   :network 'relay
   :read '(libraries
@@ -107,7 +107,7 @@ unencrypted HTTP and other ports than 443 are allowed."
           (env "CURL_CA_BUNDLE" nil))
   :environment '("LANG=C.UTF-8" "SSL_CERT_FILE" "SSL_CERT_DIR" "CURL_CA_BUNDLE")
   :memory (* 1024 1024 1024)
-  ;; Not enforced on macOS; see `html-parser'.
+  ;; Not enforced on macOS; see `eglot-trx-html-parser'.
   :accept '(hidden-files jit memory))
 
 ;;;; What can be accessed
@@ -222,7 +222,7 @@ REFUSAL and FAILURE say what went wrong, if something did."
   "Return a new relay to ENDPOINT, (SCHEME HOST PORT)."
   (let* ((relay (eglot-trx-download--make-relay :endpoint endpoint))
          ;; The names of sockets must be short.
-         (temporary-file-directory (eglot-trx-sandbox--session-directory)))
+         (temporary-file-directory (quicksand-session-directory)))
     (setf (eglot-trx-download--relay-directory relay)
           (make-temp-file "r" t))
     (condition-case err
@@ -467,7 +467,7 @@ REDIRECT is a URL or nil."
 (defun eglot-trx-download--relayed-p ()
   "Return non-nil if curl is to connect to a relay.
 On systems without Unix sockets, there is no sandbox either."
-  (or (not (eq 'none (eglot-trx-sandbox--backend)))
+  (or (not (eq 'none (quicksand-current-backend)))
       (featurep 'make-network-process '(:family local))))
 
 (defun eglot-trx-download--normalize (url)
@@ -555,8 +555,8 @@ started, DONE is called before this returns."
                   (started nil))
              (unwind-protect
                  (setq stop
-                       (eglot-trx-sandbox-run
-                        'downloader (list curl "-q" "--config" "-")
+                       (quicksand-run
+                        'eglot-trx-downloader (list curl "-q" "--config" "-")
                         (lambda (status output errors)
                           (when relay (eglot-trx-download--stop-relay relay))
                           (unless over
@@ -608,7 +608,7 @@ started, DONE is called before this returns."
                                 "" errors))))
                  ;; Without a report, it is not curl that failed.
                  (finish (if (or report (eq status 'time)) 'error 'refused)
-                         (eglot-trx-sandbox-run-describe "curl" status errors))))))))
+                         (quicksand-run-describe "curl" status errors))))))))
       (fetch url))
     (lambda ()
       (setq over t)

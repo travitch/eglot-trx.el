@@ -10,7 +10,7 @@
 (require 'ert)
 (require 'cl-lib)
 (require 'eglot-trx-unzip)
-(require 'eglot-trx-sandbox-test)
+(require 'eglot-trx-sandbox-helpers)
 
 (defmacro eglot-trx-unzip-test--with (dir jar &rest body)
   "Run BODY with DIR a directory and JAR an archive in it."
@@ -30,7 +30,7 @@
            (let ((default-directory ,dir))
              (should (eql 0 (call-process "zip" nil nil nil "-q" "-r" ,jar "m"))))
            ,@body)
-       (eglot-trx-sandbox-run-stop-all)
+       (quicksand-run-stop-all)
        (delete-directory ,dir t))))
 
 (defun eglot-trx-unzip-test--get (jar &rest patterns)
@@ -54,18 +54,18 @@
     ;; Not an archive.
     (write-region "junk" nil jar nil 'silent)
     (should (eq 'error (car (get "m/demo/x"))))
-    (should-not eglot-trx-sandbox-run--runs)))
+    (should-not quicksand-run--runs)))
 
 (ert-deftest eglot-trx-unzip-test-unconfined ()
   "Files are extracted without a sandbox."
-  (let ((eglot-trx-sandbox-backend 'none))
+  (let ((quicksand-backend 'none))
     (eglot-trx-unzip-test--with _dir jar
       (eglot-trx-unzip-test--check jar))))
 
 (ert-deftest eglot-trx-unzip-test-sandboxed ()
   "Files are extracted in the sandbox, whose failures are errors."
   (skip-unless (eglot-trx-sandbox-test--works-p))
-  (let ((eglot-trx-sandbox-backend 'auto))
+  (let ((quicksand-backend 'auto))
     (eglot-trx-unzip-test--with dir jar
       ;; Sandboxes that do not start: bubblewrap's status is 1.
       (let ((bin (expand-file-name "bin/" dir)))
@@ -90,8 +90,8 @@
 
 (ert-deftest eglot-trx-unzip-test-profile ()
   "The profile allows nothing else than reading."
-  (let ((eglot-trx-sandbox-profiles nil))
-    (let ((profile (eglot-trx-sandbox-profile 'unzip)))
+  (let ((quicksand-profiles nil))
+    (let ((profile (quicksand-profile 'eglot-trx-unzip)))
       (should (eq 'minimal (plist-get profile :base)))
       (should (equal '(libraries) (plist-get profile :read)))
       (dolist (property '(:network :write :capabilities :home :tmp :project))

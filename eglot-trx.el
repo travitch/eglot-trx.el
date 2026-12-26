@@ -4,7 +4,7 @@
 
 ;; Author: Tristan Ravitch
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "31.1") (eglot "1.24"))
+;; Package-Requires: ((emacs "31.1") (eglot "1.24") (quicksand "0.1.0"))
 ;; Keywords: tools, languages
 ;; URL: https://github.com/travitch/eglot-trx.el
 

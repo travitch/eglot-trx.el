@@ -135,7 +135,8 @@ with it and its output, a string, also if it failed or was killed."
                ;; Unless the server is not to be in a sandbox, either.
                (if (and (bound-and-true-p eglot-trx-sandbox-mode)
                         (eglot-trx-sandbox-server-profile command))
-                   (eglot-trx-sandbox-tool-command 'stratalsp-dump command)
+                   (eglot-trx-sandbox-tool-command
+                    'eglot-trx-stratalsp-dump command)
                  command))
              :coding 'utf-8-unix
              :connection-type 'pipe

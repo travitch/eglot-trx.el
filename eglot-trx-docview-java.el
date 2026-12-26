@@ -106,7 +106,7 @@ in `eglot-trx-download-local-hosts'."
   "Program that extracts pages from -javadoc.jar files, like unzip.
 It runs in a sandbox, by the profile `unzip', where it sees the system's
 libraries but no other programs.  If it is a script that runs others, add
-what it needs to the profile, in `eglot-trx-sandbox-profiles'."
+what it needs to the profile, in `quicksand-profiles'."
   :type 'string
   :group 'eglot-trx-docview)
 

@@ -307,7 +307,7 @@ With `eglot-trx-sandbox-mode', it runs in a sandbox."
           (eglot-trx-docview-go--run-doc
            (let ((command (cons program (cons "doc" args))))
              (if (bound-and-true-p eglot-trx-sandbox-mode)
-                 (eglot-trx-sandbox-tool-command 'go-doc command)
+                 (eglot-trx-sandbox-tool-command 'eglot-trx-go-doc command)
                command))
            args done)
         (error (funcall done 'error (error-message-string err))

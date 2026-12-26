@@ -21,7 +21,7 @@
 
 ;; `eglot-trx-sandbox-mode' makes Eglot run the language servers in
 ;; `eglot-trx-sandbox-servers' confined by the profiles defined here; see
-;; eglot-trx-sandbox-profile.el about profiles.  Other servers, those on
+;; quicksand.el about profiles.  Other servers, those on
 ;; remote machines, and those Eglot connects to over the network run as
 ;; usual.
 ;;
@@ -50,19 +50,20 @@
 (require 'eglot)
 (require 'project)
 (require 'eglot-trx)
-(require 'eglot-trx-sandbox-profile)
+(require 'quicksand)
+(require 'eglot-trx-sandbox)
 
 (declare-function eglot-trx-jdtls--bundles "eglot-trx-jdtls")
 
 (defcustom eglot-trx-sandbox-servers
-  '((rust-analyzer "rust-analyzer")
-    (gopls "gopls")
-    (clangd "clangd\\(?:-[0-9.]+\\)?")
-    (ty "ty" "server")
-    (zuban "zuban" "server")
-    (typescript "tsc\\|tsgo" "--lsp")
-    (jdtls "jdtls\\|org\\.eclipse\\.equinox\\.launcher.*\\.jar")
-    (stratalsp "stratalsp"))
+  '((eglot-trx-rust-analyzer "rust-analyzer")
+    (eglot-trx-gopls "gopls")
+    (eglot-trx-clangd "clangd\\(?:-[0-9.]+\\)?")
+    (eglot-trx-ty "ty" "server")
+    (eglot-trx-zuban "zuban" "server")
+    (eglot-trx-typescript "tsc\\|tsgo" "--lsp")
+    (eglot-trx-jdtls "jdtls\\|org\\.eclipse\\.equinox\\.launcher.*\\.jar")
+    (eglot-trx-stratalsp "stratalsp"))
   "The language servers that `eglot-trx-sandbox-mode' runs in a sandbox.
 Each element is (PROFILE PROGRAM ARGUMENT...): the name of a sandbox
 profile, a regexp for the name of the server's program, without
@@ -71,7 +72,7 @@ counts.  PROGRAM may be anywhere in the command, so that servers run by
 other programs are not missed; those programs are in the sandbox, too.
 
 Remove an element to run its server without a sandbox.  To change what a
-server may do, see `eglot-trx-sandbox-profiles'."
+server may do, see `quicksand-profiles'."
   :type '(repeat (cons (symbol :tag "Profile")
                        (cons (regexp :tag "Program")
                              (repeat :tag "Arguments" string))))
@@ -83,21 +84,32 @@ server may do, see `eglot-trx-sandbox-profiles'."
 
 ;;;; Profiles
 
+;; The base of the profiles of servers.
+(quicksand-define-profile 'eglot-trx-language-server
+  :base 'general
+  ;; They propose changes, but Emacs makes them.
+  :project 'read
+  :read '(system program)
+  :tmp t
+  :environment '("HOME" "PATH" "LANG" "LC_ALL" "LC_CTYPE" "USER" "LOGNAME" "TZ")
+  ;; The latter is not enforced on macOS.
+  :accept '(hidden-files jit))
+
 (defun eglot-trx-sandbox--cargo-lock (project)
   "Return the Cargo.lock of the directory PROJECT, a list, if it has crates.
 Create it if needed: Cargo cannot, as it can only write the file."
   (when-let* ((project)
               ((file-exists-p (expand-file-name "Cargo.toml" project)))
-              (file (eglot-trx-sandbox--project-path "Cargo.lock" project)))
+              (file (quicksand-project-path "Cargo.lock" project)))
     (unless (file-exists-p file)
       (write-region "" nil file nil 'silent nil 'excl))
     (list file)))
 
-(eglot-trx-sandbox-define-profile 'rust-analyzer
-  :inherit 'language-server
+(quicksand-define-profile 'eglot-trx-rust-analyzer
+  :inherit 'eglot-trx-language-server
   ;; Cargo, build scripts and procedural macros.
   :capabilities '(subprocesses)
-  :home "rust-analyzer"
+  :home "eglot-trx-rust-analyzer"
   ;; Not all of ~/.cargo: it can have credentials.
   :read '((env "RUSTUP_HOME" "~/.rustup")
           (env "CARGO_HOME" "~/.cargo"
@@ -110,11 +122,11 @@ Create it if needed: Cargo cannot, as it can only write the file."
                  "CARGO_TARGET_DIR={home}/target"
                  (offline "CARGO_NET_OFFLINE=true")))
 
-(eglot-trx-sandbox-define-profile 'gopls
-  :inherit 'language-server
+(quicksand-define-profile 'eglot-trx-gopls
+  :inherit 'eglot-trx-language-server
   ;; The go command.
   :capabilities '(subprocesses)
-  :home "gopls"
+  :home "eglot-trx-gopls"
   :read '((program "go")
           (env "GOROOT" nil)
           (env "GOMODCACHE" nil)
@@ -127,16 +139,16 @@ Create it if needed: Cargo cannot, as it can only write the file."
                  "CGO_ENABLED"
                  (offline "GOPROXY=off")))
 
-(eglot-trx-sandbox-define-profile 'clangd
-  :inherit 'language-server
-  :home "clangd"
+(quicksand-define-profile 'eglot-trx-clangd
+  :inherit 'eglot-trx-language-server
+  :home "eglot-trx-clangd"
   ;; Its configuration, on GNU/Linux and macOS.
   :read '("~/.config/clangd" "~/Library/Preferences/clangd")
   ;; Its index.
   :write '((project ".cache/clangd")))
 
-(eglot-trx-sandbox-define-profile 'python-server
-  :inherit 'language-server
+(quicksand-define-profile 'eglot-trx-python-server
+  :inherit 'eglot-trx-language-server
   ;; Interpreters and virtual environments outside of the project.
   :read '((env "VIRTUAL_ENV" nil)
           (env "CONDA_PREFIX" nil)
@@ -150,20 +162,20 @@ Create it if needed: Cargo cannot, as it can only write the file."
           "~/.cache/pypoetry/virtualenvs")
   :environment '("VIRTUAL_ENV" "CONDA_PREFIX"))
 
-(eglot-trx-sandbox-define-profile 'ty
-  :inherit 'python-server
-  :home "ty")
+(quicksand-define-profile 'eglot-trx-ty
+  :inherit 'eglot-trx-python-server
+  :home "eglot-trx-ty")
 
-(eglot-trx-sandbox-define-profile 'zuban
-  :inherit 'python-server
-  :home "zuban")
+(quicksand-define-profile 'eglot-trx-zuban
+  :inherit 'eglot-trx-python-server
+  :home "eglot-trx-zuban")
 
-(eglot-trx-sandbox-define-profile 'typescript
-  :inherit 'language-server
+(quicksand-define-profile 'eglot-trx-typescript
+  :inherit 'eglot-trx-language-server
   ;; When installed by npm, tsc is a script for Node.js that runs the
   ;; actual program.
   :capabilities '(subprocesses jit)
-  :home "typescript"
+  :home "eglot-trx-typescript"
   :read '((program "node")))
 
 (defun eglot-trx-sandbox--jdtls-bundles (_project)
@@ -171,13 +183,13 @@ Create it if needed: Cargo cannot, as it can only write the file."
   (and (fboundp 'eglot-trx-jdtls--bundles)
        (eglot-trx-jdtls--bundles)))
 
-(eglot-trx-sandbox-define-profile 'jdtls
-  :inherit 'language-server
+(quicksand-define-profile 'eglot-trx-jdtls
+  :inherit 'eglot-trx-language-server
   ;; Java, Maven and Gradle.
   :capabilities '(subprocesses jit)
   ;; Gradle connects to its daemon.
   :network 'loopback
-  :home "jdtls"
+  :home "eglot-trx-jdtls"
   ;; Builds write into the project.
   :project 'write
   ;; Not all of ~/.m2: settings.xml can have credentials.
@@ -192,21 +204,21 @@ Create it if needed: Cargo cannot, as it can only write the file."
   :write '((option "-data"))
   :environment '("JAVA_HOME"))
 
-(eglot-trx-sandbox-define-profile 'stratalsp
-  :inherit 'language-server
-  :home "stratalsp")
+(quicksand-define-profile 'eglot-trx-stratalsp
+  :inherit 'eglot-trx-language-server
+  :home "eglot-trx-stratalsp")
 
 ;; Commands that Emacs runs besides servers, with their programs.
 
-(eglot-trx-sandbox-define-profile 'go-doc
+(quicksand-define-profile 'eglot-trx-go-doc
   ;; With its home, too, to share its caches.
-  :inherit 'gopls)
+  :inherit 'eglot-trx-gopls)
 
-(eglot-trx-sandbox-define-profile 'stratalsp-dump
+(quicksand-define-profile 'eglot-trx-stratalsp-dump
   ;; It only reads the file that is its argument.
-  :inherit 'stratalsp
+  :inherit 'eglot-trx-stratalsp
   :project nil
-  :home "stratalsp-dump")
+  :home "eglot-trx-stratalsp-dump")
 
 ;;;; Eglot
 
@@ -234,18 +246,18 @@ besides language servers.  Return it as it is without
 `eglot-trx-sandbox-mode', or if that directory is remote."
   (if (or (not eglot-trx-sandbox-mode)
           (file-remote-p default-directory)
-          (eq 'none (eglot-trx-sandbox--backend)))
+          (eq 'none (quicksand-current-backend)))
       command
-    (let* ((project (and (plist-get (eglot-trx-sandbox-profile profile) :project)
+    (let* ((project (and (plist-get (quicksand-profile profile) :project)
                          (project-current)))
            (sandboxed
-            (if (plist-get (eglot-trx-sandbox-profile profile) :project)
-                (eglot-trx-sandbox-command
+            (if (plist-get (quicksand-profile profile) :project)
+                (quicksand-command
                  profile command
                  :project (if project (project-root project) default-directory)
                  :external (eglot-trx-sandbox--external-roots project)
                  :directory default-directory)
-              (eglot-trx-sandbox-command profile command))))
+              (quicksand-command profile command))))
       (cons (propertize (car sandboxed) 'eglot-trx-sandbox (cons profile command))
             (cdr sandboxed)))))
 
@@ -257,12 +269,12 @@ besides language servers.  Return it as it is without
 This is advice for the value of `eglot--cmd'."
   (let ((profile (and (not (file-remote-p default-directory))
                       (eglot-trx-sandbox-server-profile command))))
-    (if (or (null profile) (eq 'none (eglot-trx-sandbox--backend)))
+    (if (or (null profile) (eq 'none (quicksand-current-backend)))
         command
       ;; A server that is told about Emacs's process ends when that ends;
       ;; in the sandbox, it seems to have.  See the next function.
       (setq eglot-withhold-process-id t)
-      (let ((sandboxed (eglot-trx-sandbox-command
+      (let ((sandboxed (quicksand-command
                         profile command
                         ;; Eglot runs servers in the project's root.
                         :project default-directory
@@ -286,9 +298,9 @@ Also confine changes of `eglot-withhold-process-id'.  This is advice for
 (define-minor-mode eglot-trx-sandbox-mode
   "Global minor mode to run language servers in a sandbox.
 `eglot-trx-sandbox-servers' has the servers and their profiles, and
-\\[eglot-trx-sandbox-describe-profile] shows what a profile allows.
+\\[quicksand-describe-profile] shows what a profile allows.
 \"go doc\" and the dumps of stratalsp are run in a sandbox, too, by the
-profiles `go-doc' and `stratalsp-dump'.
+profiles `eglot-trx-go-doc' and `eglot-trx-stratalsp-dump'.
 
 This is for servers that Eglot starts from now on: use
 \\[eglot-reconnect] to restart one.  If the sandbox does not work, they

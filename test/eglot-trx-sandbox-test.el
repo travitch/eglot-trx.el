@@ -3,28 +3,24 @@
 ;;; Commentary:
 
 ;; Tests of the process parsing untrusted data.  Those that confine it
-;; are skipped if there is no sandbox that works here.
+;; are skipped if there is no sandbox that works here.  How such
+;; processes are managed and confined is tested by quicksand.
 
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
 (require 'eglot-trx-sandbox)
+(require 'eglot-trx-sandbox-helpers)
 
 (defmacro eglot-trx-sandbox-test--with (backend &rest body)
   "Run BODY with BACKEND and no process running, before or after."
   (declare (indent 1) (debug t))
-  `(let ((eglot-trx-sandbox-backend ,backend)
-         (eglot-trx-sandbox--warned nil))
-     (eglot-trx-sandbox--stop)
+  `(let ((quicksand-backend ,backend)
+         (quicksand--warned nil))
+     (quicksand-stop-worker eglot-trx-sandbox--parser)
      (unwind-protect (progn ,@body)
-       (eglot-trx-sandbox--stop))))
-
-(defun eglot-trx-sandbox-test--wait (pred)
-  "Wait until PRED holds, for at most 10s, and return its value."
-  (let ((end (+ (float-time) 10)))
-    (while (and (not (funcall pred)) (< (float-time) end))
-      (accept-process-output nil 0.01))
-    (funcall pred)))
+       (quicksand-stop-worker eglot-trx-sandbox--parser))))
 
 (defun eglot-trx-sandbox-test--parse (html)
   "Return (STATUS VALUE) for the string HTML."
@@ -37,18 +33,6 @@
   (with-temp-buffer
     (insert html)
     (libxml-parse-html-region (point-min) (point-max))))
-
-(defun eglot-trx-sandbox-test--works-p ()
-  "Return non-nil if there is a sandbox that works here."
-  (pcase system-type
-    ('gnu/linux
-     (and (executable-find "bwrap")
-          (eql 0 (call-process "bwrap" nil nil nil "--unshare-all"
-                               "--ro-bind" "/" "/" "true"))))
-    ('darwin
-     (and (executable-find "sandbox-exec")
-          (eql 0 (call-process "sandbox-exec" nil nil nil
-                               "-p" "(version 1)(allow default)" "true"))))))
 
 (defun eglot-trx-sandbox-test--check-parsing ()
   "Check that parsing in the process gives the DOM that libxml does."
@@ -75,163 +59,35 @@
   (skip-unless (eglot-trx-sandbox-test--works-p))
   (eglot-trx-sandbox-test--with 'auto
     (eglot-trx-sandbox-test--check-parsing)
-    (should-not (eq 'none (process-get eglot-trx-sandbox--process :backend)))))
+    (should-not (eq 'none (process-get (quicksand--worker-process
+                                        eglot-trx-sandbox--parser)
+                                       :backend)))))
 
-(defun eglot-trx-sandbox-test--try (directory &rest attempts)
-  "Return which ATTEMPTS succeed in the sandbox of the parser.
-DIRECTORY is that of its input.  Each attempt is a form; its value is
-non-nil if it succeeds without an error."
-  (pcase-let ((`(,command . ,process-environment)
-               (eglot-trx-sandbox--command directory)))
-    ;; The usual command, but evaluating forms instead of the program.
-    (setq command
-          (append (butlast command 4)
-                  (list "--eval"
-                        (prin1-to-string
-                         `(princ (list ,@(mapcar
-                                          (lambda (form)
-                                            `(condition-case nil
-                                                 (and ,form t)
-                                               (error nil)))
-                                          attempts)))))))
-    (with-temp-buffer
-      (should (eql 0 (apply #'call-process (car command) nil '(t nil) nil
-                            (cdr command))))
-      (car (read-from-string (buffer-string))))))
+(ert-deftest eglot-trx-sandbox-test-profile ()
+  "The parser is confined as quicksand's sandboxed Emacs is, or as told."
+  (let ((quicksand-profiles nil))
+    (should (equal (plist-get (quicksand-profile 'eglot-trx-html-parser) :read)
+                   (plist-get (quicksand-profile 'emacs) :read)))
+    (should-not (plist-get (quicksand-profile 'eglot-trx-html-parser) :network))
+    (should-not (plist-get (quicksand-profile 'eglot-trx-html-parser) :capabilities)))
+  (let ((quicksand-profiles '((eglot-trx-html-parser :read ("/x")))))
+    (should (member "/x" (plist-get (quicksand-profile 'eglot-trx-html-parser) :read)))))
 
-(ert-deftest eglot-trx-sandbox-test-confinement ()
-  "The process can neither read other files, nor write, nor connect."
-  (skip-unless (eglot-trx-sandbox-test--works-p))
-  (let* ((dir (file-truename (make-temp-file "eglot-trx-sandbox-test" t)))
-         (input (expand-file-name "input" dir))
-         (secret (file-truename (make-temp-file "eglot-trx-secret" nil nil "x")))
-         (server (make-network-process :name "eglot-trx-test" :server t
-                                       :host "127.0.0.1" :service t :noquery t))
-         (connect `(make-network-process
-                    :name "x" :host "127.0.0.1"
-                    :service ,(process-contact server :service)))
-         (listen '(make-network-process :name "x" :server t :host "127.0.0.1"
-                                        :service t))
-         (run `(call-process ,(eglot-trx-sandbox--emacs) nil t nil "--version")))
-    (write-region "x" nil input nil 'silent)
-    (unwind-protect
-        (eglot-trx-sandbox-test--with 'auto
-          (cl-flet ((try (&rest forms)
-                      (apply #'eglot-trx-sandbox-test--try dir forms)))
-            (should (equal (try `(insert-file-contents ,input)
-                                `(insert-file-contents ,secret)
-                                `(write-region "x" nil ,(concat dir "/x"))
-                                '(progn (write-region "x" nil "/x") t)
-                                run connect listen
-                                '(getenv "HOME") '(getenv "PATH"))
-                           '(t nil nil nil nil nil nil nil nil)))
-            ;; Check the check: these can succeed.
-            (let ((eglot-trx-sandbox-profiles
-                   `((html-parser :read (,secret) :network full
-                                  :capabilities (subprocesses)))))
-              (should (equal (try `(insert-file-contents ,secret) run connect
-                                  listen)
-                             '(t t t t))))
-            (when (eq (eglot-trx-sandbox--backend) 'bwrap)
-              (let ((eglot-trx-sandbox-profiles
-                     '((html-parser :network loopback))))
-                (should (equal (try connect listen) '(nil t))))
-              (should (equal (try '(file-exists-p "/usr/bin")
-                                  `(file-exists-p ,secret)
-                                  '(progn (write-region "x" nil "/dev/shm/x") t))
-                             '(nil nil nil)))
-              ;; The filter of system calls alone blocks the network.
-              (when (eglot-trx-seccomp-architecture)
-                (let ((eglot-trx-sandbox-profiles
-                       '((html-parser :bwrap (:options ("--share-net"))))))
-                  (should (equal (try connect listen) '(nil nil))))))))
-      (delete-process server)
-      (delete-file secret)
-      (delete-directory dir t))))
-
-(ert-deftest eglot-trx-sandbox-test-backend ()
-  "`auto' depends on the system; a missing program is an error."
-  (eglot-trx-sandbox-test--with 'auto
-    (let ((warnings 0))
-      (cl-letf (((symbol-function 'display-warning)
-                 (lambda (&rest _) (cl-incf warnings))))
-        (let ((system-type 'gnu/linux))
-          (should (eq (eglot-trx-sandbox--backend) 'bwrap)))
-        (let ((system-type 'darwin))
-          (should (eq (eglot-trx-sandbox--backend) 'sandbox-exec)))
-        (should (= warnings 0))
-        (let ((system-type 'windows-nt))
-          (should (eq (eglot-trx-sandbox--backend) 'none))
-          (should (eq (eglot-trx-sandbox--backend) 'none)))
-        (should (= warnings 1))
-        (let ((system-type 'berkeley-unix))
-          (should-error (eglot-trx-sandbox--backend))))))
+(ert-deftest eglot-trx-sandbox-test-errors ()
+  "Failures of the process are errors."
+  (skip-unless (executable-find "sh"))
   (eglot-trx-sandbox-test--with 'bwrap
     (let ((exec-path nil))
       (pcase-let ((`(,status ,message) (eglot-trx-sandbox-test--parse "x")))
         (should (eq status 'error))
-        (should (string-search "install bubblewrap" message))
-        (should (string-search "eglot-trx-sandbox-backend" message)))
-      (should-not eglot-trx-sandbox--process))))
-
-(ert-deftest eglot-trx-sandbox-test-queue ()
-  "Requests are answered in order; those not sent can be withdrawn."
+        (should (string-search "install bubblewrap" message)))))
   (eglot-trx-sandbox-test--with 'none
-    (let (log)
-      (cl-flet ((ask (name)
-                  (eglot-trx-sandbox-parse-html
-                   name (lambda (_ _) (push name log)))))
-        (ask "a")
-        (let ((withdraw (ask "b")))
-          (ask "c")
-          (funcall withdraw))
-        (eglot-trx-sandbox-test--wait (lambda () (member "c" log)))
-        (should (equal log '("c" "a")))))))
-
-(ert-deftest eglot-trx-sandbox-test-replaced ()
-  "The process is reused, then replaced, and its directory deleted."
-  (eglot-trx-sandbox-test--with 'none
-    (eglot-trx-sandbox-test--parse "x")
-    (let* ((first eglot-trx-sandbox--process)
-           (dir (process-get first :directory)))
-      (should (file-directory-p dir))
-      (eglot-trx-sandbox-test--parse "x")
-      (should (eq first eglot-trx-sandbox--process))
-      (process-put first :requests eglot-trx-sandbox--max-requests)
-      (should (eq 'ok (car (eglot-trx-sandbox-test--parse "x"))))
-      (should-not (eq first eglot-trx-sandbox--process))
-      (should-not (process-live-p first))
-      (should-not (file-exists-p dir)))
-    ;; When idle, it is stopped.
-    (let ((eglot-trx-sandbox-idle-timeout 0.05))
-      (eglot-trx-sandbox-test--parse "x")
-      (should (eglot-trx-sandbox-test--wait
-               (lambda () (null eglot-trx-sandbox--process)))))))
-
-(ert-deftest eglot-trx-sandbox-test-failures ()
-  "A process that dies, hangs or misbehaves is an error, then replaced."
-  (skip-unless (executable-find "sh"))
-  (pcase-dolist (`(,script . ,expected)
-                 ;; They read first: writing to a process that is gone
-                 ;; ends Emacs in batch mode, by SIGPIPE.
-                 '(("read x; echo oops >&2; exit 3" . "ended: oops")
-                   ("read x; exit 3" . "ended")
-                   ("sleep 60" . "took more than")
-                   ("read x; echo 'not json'; sleep 60" . "malformed answer")
-                   ("read x; echo '[1,\"p\",0]'; sleep 60" . "Malformed answer")
-                   ("read x; echo '{\"error\":\"why\"}'; sleep 60" . "why")
-                   ("read x; yes; sleep 60" . "too large")))
-    (eglot-trx-sandbox-test--with 'none
-      (let ((eglot-trx-sandbox-timeout 1))
-        (cl-letf (((symbol-function 'eglot-trx-sandbox--command)
-                   (lambda (&rest _)
-                     (cons (list "sh" "-c" script) process-environment)))
-                  ((default-value 'eglot-trx-sandbox--max-answer) 100000))
-          (pcase-let ((`(,status ,message) (eglot-trx-sandbox-test--parse "x")))
-            (should (eq status 'error))
-            (should (string-search expected message)))))
-      (eglot-trx-sandbox--stop)
-      (should (eq 'ok (car (eglot-trx-sandbox-test--parse "x")))))))
+    (cl-letf (((symbol-function 'quicksand--worker-command)
+               (lambda (&rest _)
+                 (cons (list "sh" "-c" "read x; echo '[\"ok\",[1,\"p\",0]]'; sleep 60")
+                       process-environment))))
+      (should (equal (eglot-trx-sandbox-test--parse "x")
+                     '(error "Malformed answer of the sandboxed parser"))))))
 
 (ert-deftest eglot-trx-sandbox-test-decode-dom ()
   "Representations of DOMs that are not well-formed are errors."

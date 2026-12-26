@@ -23,7 +23,7 @@
   "Directory holding the test fixtures.")
 
 ;; The sandbox has tests of its own; these run without its program.
-(setq eglot-trx-sandbox-backend 'none)
+(setq quicksand-backend 'none)
 
 ;;;; Test sources
 

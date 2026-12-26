@@ -10,14 +10,14 @@
 
 (require 'eglot-trx-sandbox-eglot)
 
-(setq eglot-trx-sandbox-home-directory
+(setq quicksand-home-directory
       (file-name-as-directory (make-temp-file "eglot-trx-homes" t)))
 (add-hook 'kill-emacs-hook
           (lambda ()
             ;; Go makes its caches read-only.
             (call-process "chmod" nil nil nil "-R" "u+w"
-                          eglot-trx-sandbox-home-directory)
-            (delete-directory eglot-trx-sandbox-home-directory t)))
+                          quicksand-home-directory)
+            (delete-directory quicksand-home-directory t)))
 ;; The copy of this fixture is not under version control, and Eglot would
 ;; take src/ for the project.
 (setq project-vc-extra-root-markers '("Cargo.toml"))

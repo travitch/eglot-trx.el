@@ -83,11 +83,15 @@ rather than buffers can use ~eglot-trx-enabled-for-server-p~.
 * Development
 
 #+begin_src sh
-make deps              # once: install package-lint
+make deps              # once: install quicksand and package-lint
+make quicksand         # install quicksand's latest commits
 make all               # compile, checkdoc, package-lint, unit tests
 make test-integration  # against real servers (skipped if not installed)
 make test-integration-sandbox # the same, with the servers in the sandbox
 #+end_src
+
+quicksand, which provides the sandboxes, is built into =.eask/= from
+[[https://github.com/travitch/quicksand.el][its GitHub repository]]; its own tests are there.
 
 The integration tests run against ty, zuban, rust-analyzer, jdtls,
 TypeScript's native server, clangd, gopls and stratalsp, found on =PATH= or in the

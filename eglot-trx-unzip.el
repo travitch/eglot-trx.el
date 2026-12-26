@@ -21,14 +21,15 @@
 
 ;; Archives, such as -javadoc.jar files, are downloaded, and unzip is an
 ;; old C program.  `eglot-trx-unzip' runs it in a sandbox of its own, the
-;; profile `unzip': it sees the system's libraries, its program and the one
-;; archive, writes to its standard output only, and has neither network
-;; access nor subprocesses.
+;; profile `eglot-trx-unzip': it sees the system's libraries, its
+;; program and the one archive, writes to its standard output only, and
+;; has neither network access nor subprocesses.
 
 ;;; Code:
 
 (require 'cl-lib)
-(require 'eglot-trx-sandbox-run)
+(require 'quicksand-run)
+(require 'eglot-trx-sandbox)
 
 (defcustom eglot-trx-unzip-max-size (* 32 1024 1024)
   "The size in bytes of the largest file extracted from an archive.
@@ -36,12 +37,12 @@ Small archives can have files of any size."
   :type 'natnum
   :group 'eglot-trx-sandbox)
 
-(eglot-trx-sandbox-define-profile 'unzip
+(quicksand-define-profile 'eglot-trx-unzip
   :base 'minimal
   :read '(libraries)
   :environment '("LANG=C.UTF-8")
   :memory (* 512 1024 1024)
-  ;; Not enforced on macOS; see `html-parser'.
+  ;; Not enforced on macOS; see `eglot-trx-html-parser'.
   :accept '(hidden-files jit memory))
 
 (defun eglot-trx-unzip (program archive patterns done)
@@ -61,8 +62,8 @@ returns.  Signal an error if PROGRAM cannot be started."
     (cl-labels
         ((run (patterns)
            (setq cancel
-                 (eglot-trx-sandbox-run
-                  'unzip (list file "-p" archive (car patterns))
+                 (quicksand-run
+                  'eglot-trx-unzip (list file "-p" archive (car patterns))
                   (lambda (status output errors)
                     (cond
                      ;; 1 is for warnings, but also what bubblewrap gives
@@ -72,7 +73,7 @@ returns.  Signal an error if PROGRAM cannot be started."
                      ;; 11: there is no such file.
                      ((not (memq status '(0 11)))
                       (funcall done 'error
-                               (eglot-trx-sandbox-run-describe
+                               (quicksand-run-describe
                                 (format "%s, reading %s," program
                                         (file-name-nondirectory archive))
                                 status errors)))

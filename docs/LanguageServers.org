@@ -335,7 +335,7 @@ The commands are in ~eglot-trx-clangd-command-map~:
 extensions, ~folding~, ~selection-range~, ~diagnostic-docs~ and ~docview~ apply
 to clangd: clang-tidy diagnostics link to the documentation of their check
 (configure clang-tidy in a =.clangd= file), and the documentation view finds
-C++ entries of DevDocs by their qualified names (see [[file:../README.org::*Documentation view][Documentation view]]).
+C++ entries of DevDocs by their qualified names (see [[file:DocViewer.org::*Finding the symbol][Finding the symbol]]).
 clangd has no code lenses, workspace or pull diagnostics, or file rename
 operations, so the other generic extensions never activate.
 
@@ -408,7 +408,7 @@ Of the generic extensions, ~folding~, ~selection-range~, ~code-lens~,
 ~diagnostic-docs~ and ~docview~ apply to gopls: its analyzers' diagnostics link
 to their documentation, its lenses (=go mod tidy=, =go generate=, upgrade
 dependencies, run tests...) need no client support beyond ~code-lens~, and the
-documentation view has Go sources (see [[file:../README.org::*Documentation view][Documentation view]]). gopls offers no
+documentation view has Go sources (see [[file:DocViewer.org::*Sources][the sources]]). gopls offers no
 workspace diagnostics or file rename operations, and only offers pull
 diagnostics with its experimental =pullDiagnostics= option, while still pushing
 them, so ~workspace-diagnostics~, ~will-rename~ and ~diagnostic-refresh~ have

@@ -1,0 +1,131 @@
+#+TITLE: Documentation view
+
+How the documentation view (=C-c e t v=, ~eglot-trx-docview-toggle~) finds
+the symbol at point, what each source shows and where it reads it from, how
+pages are cached, and how to write sources. See [[file:../README.org::*Documentation view][the README]] for the sources
+of each mode, the display and pinning, and [[file:Sandboxing.org][Sandboxing.org]] for how pages
+are downloaded and parsed.
+
+* Finding the symbol
+
+The sources share a /subject/, resolved once per symbol from its name, the
+server's hover and definition, and language-specific information:
+
+- *Rust* (rust-analyzer): the item's documentation URLs
+  (=experimental/externalDocs=) give its crate and qualified names
+  (=std::collections::HashMap::new=).
+- *Python*: the dotted expression at point (=os.path.join=), with import
+  aliases resolved (=np.array=), and the definition's module; under
+  =site-packages=, the distribution and version from its =dist-info=.
+- *Java* (jdtls): the definition's =jdt://= URI gives the class, its jar,
+  Maven coordinates and javadoc location; the hover gives the member and its
+  parameter types, and names for DevDocs (=String.toUpperCase=).
+- *C/C++* (clangd): qualified names from =textDocument/symbolInfo=
+  (=std::vector::push_back=), as DevDocs's =cpp= document names entries.
+- *Go* (gopls): the package from the definition's directory (the module path
+  of its =go.mod=, the version of module cache directories, the Go version
+  for the standard library), and the symbol from the hover, qualified by its
+  type for methods (=Builder.WriteString=). On a package name, as in
+  =fmt.Println=, the package of the import.
+- *JavaScript/TypeScript* (any server): the dotted expression at point, with
+  imports and requires resolved (=fs.readFileSync=, =path.join=), then the
+  definition:
+  - in =node_modules=: the package (=@org/pkg= for scoped ones), version and
+    directory, from its =package.json=. =@types/foo= is attributed to =foo=,
+    through its JavaScript source with TypeScript 7's server (see
+    ~typescript/source-definition~), otherwise by name;
+  - in TypeScript's lib files: a built-in, named from its declaration
+    (=Array.prototype.map=, =Document.querySelector=; members of DOM mixins
+    such as =ParentNode= get the type of the global they are accessed on);
+  - in =@types/node=, or an import of a built-in module (=node:fs=): a
+    Node.js API, whose version is =@types/node='s.
+
+* Sources
+
+- *devdocs*: searches ~devdocs-current-docs~ if set, else the installed
+  documents matching ~eglot-trx-docview-devdocs-alist~ for the mode (e.g.
+  =python~3.14=, newest first). It reads ~devdocs-data-dir~ directly, so
+  devdocs.el is only needed to install documents. Qualified names match
+  entries ending with them; an unqualified name only a unique such entry. Only
+  the part of the page about the symbol is shown. A document's index is read
+  when first searched, or ahead of time once Emacs is idle for
+  ~eglot-trx-docview-devdocs-preload-delay~ (3 seconds) after
+  ~eglot-trx-docview-mode~ is turned on in a buffer that searches it.
+- *docs-rs*: prefers local documentation when it exists
+  (~eglot-trx-docview-rust-prefer-local~): =rustup component add rust-docs=
+  for the standard library, =cargo doc= for dependencies.
+- *javadoc*: shows the class or member (overloads told apart by parameter
+  types), from javadoc of any version since JDK 8, read from the first of:
+  - local JDK documentation in ~eglot-trx-docview-java-jdk-docs~ (an =api=
+    directory, e.g. =/usr/share/javadoc/java-21-openjdk/api=);
+  - the dependency's =-javadoc.jar= next to its jar in =~/.m2=, the Gradle
+    cache or ~eglot-trx-docview-java-javadoc-directory~ (extracted with
+    ~eglot-trx-docview-java-unzip-program~);
+  - the project's built documentation (~eglot-trx-docview-java-project-docs~);
+  - the web: =docs.oracle.com= or [[https://javadoc.io][javadoc.io]]
+    (~eglot-trx-docview-java-web-url~).
+  =M-x eglot-trx-docview-java-download-javadoc= downloads the =-javadoc.jar= of
+  the dependency at point (=C-u=: of all the Maven project's dependencies),
+  with Maven if available (using your =settings.xml=), else from
+  ~eglot-trx-docview-java-repository-url~ into
+  ~eglot-trx-docview-java-javadoc-directory~.
+- *pypi*: the package's summary, links and README
+  (~eglot-trx-docview-pypi-description~, cut at
+  ~eglot-trx-docview-pypi-description-max~ characters). Nothing for the
+  standard library or project files. The installed distributions are read
+  from =site-packages= as needed; whether it changed (after a =pip install=)
+  is checked at most every ~eglot-trx-docview-python-site-check-interval~
+  seconds (5; ~eglot-trx-docview-python-remote-site-check-interval~, 60, for
+  remote directories).
+- *npm*: the package's description, links, license and README
+  (~eglot-trx-docview-npm-readme~), read offline from =node_modules=. Packages
+  that aren't installed are fetched from the registry, without README (the
+  registry only serves it inside the whole, often huge, package document).
+- *mdn*: the page up to its examples (~eglot-trx-docview-mdn-examples~), in
+  ~eglot-trx-docview-mdn-locale~, read as JSON, falling back to MDN's search.
+- *nodejs*: from nodejs.org's JSON documentation, for =@types/node='s version
+  or else the current one.
+- *mdn*, *nodejs* and *devdocs*: DevDocs' =javascript=, =dom= and =node=
+  documents contain the same pages, so ~mdn~ and ~nodejs~ stay empty when
+  ~devdocs~ has the symbol, unless ~eglot-trx-docview-javascript-prefer-devdocs~
+  is nil.
+- *go-doc*: runs =go doc= (~eglot-trx-docview-go-program~) with the package's
+  directory, or its import path for modules in the module cache; =-u= for
+  unexported symbols. On a package, its documentation and index.
+- *pkg-go-dev*: the symbol's declaration, documentation and examples, from
+  the page of the version in use (=strings@go1.25.1=,
+  =golang.org/x/text@v0.31.0/language=) on ~eglot-trx-docview-go-pkgsite-url~.
+  Packages of modules matching =GOPRIVATE= are never looked up there, nor,
+  unless ~eglot-trx-docview-go-pkgsite-unversioned~, those of the modules you
+  are working on, which have no version. Go buffers don't use ~devdocs~ by
+  default: DevDocs' Go document only has the standard library, which
+  ~go-doc~ and ~pkg-go-dev~ cover too.
+
+* Caching and network
+
+Fetched pages are cached for ~eglot-trx-docview-cache-ttl~ seconds, and failed
+fetches aren't retried for ~eglot-trx-docview-failure-ttl~ (both an hour);
+=M-x eglot-trx-docview-clear-cache= forgets both. With SQLite support the cache
+is ~eglot-trx-docview-cache-file~, persistent and shared between Emacs
+processes; otherwise it is in memory (~eglot-trx-docview-cache-backend~
+chooses explicitly). Concurrent requests for a page share one fetch. Local
+files are never cached. The last few pages parsed are kept in memory, and
+parsed again only if their HTML changed.
+
+Set ~eglot-trx-docview-network~ to nil to never fetch: ~docs-rs~ and ~javadoc~
+then use only local documentation, ~npm~ only installed packages, and ~pypi~,
+~mdn~, ~nodejs~ and ~pkg-go-dev~ only the cache.
+
+* Writing sources
+
+~eglot-trx-docview-define-source~ defines a source by a request function
+(taking the subject and a callback, returning a canceller) and a render
+function. ~eglot-trx-docview-subject-functions~ lets a backend add to the
+subject. A request can compare its payload's key with
+~eglot-trx-docview-current-key~, the key of the body shown, to skip reading a
+page again. ~eglot-trx-docview-fetch~, ~eglot-trx-docview-parse-html~ (which is
+asynchronous, and caches by a key such as the URL), ~eglot-trx-docview-then~ (to
+do one after the other), ~eglot-trx-docview-render-html~ and
+~eglot-trx-docview-anchor-block~ help with web documentation, and
+=eglot-trx-cache.el= provides in-memory or SQLite caches
+(~eglot-trx-cache-create~, ~-get~, ~-put~, ~-remove~, ~-purge~, ~-clear~).

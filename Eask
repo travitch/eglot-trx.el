@@ -21,6 +21,8 @@
 
 (depends-on "emacs" "31.1")
 (depends-on "eglot" "1.24")
+;; Not in an archive yet: built from its GitHub repository.
+(depends-on "quicksand" :repo "travitch/quicksand.el" :fetcher 'github)
 
 (development
  (depends-on "package-lint"))

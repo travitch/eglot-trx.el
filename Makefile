@@ -3,13 +3,19 @@ EASK ?= eask
 UNIT_TESTS = $(wildcard test/*-test.el)
 INTEGRATION_TESTS = $(wildcard test/*-integration.el)
 
-.PHONY: all deps compile test test-integration test-integration-sandbox lint checkdoc package-lint clean
+.PHONY: all deps quicksand compile test test-integration test-integration-sandbox lint checkdoc package-lint clean
 
 all: compile lint test
 
-# Installs package-lint (a development dependency) into .eask/.
+# Installs quicksand (from GitHub) and package-lint (a
+# development dependency) into .eask/.
 deps:
 	$(EASK) install-deps --dev
+
+# Installs quicksand again, to pick up new commits on GitHub.
+quicksand:
+	rm -rf .eask/*/elpa/quicksand-*
+	$(EASK) install-deps
 
 compile:
 	$(EASK) compile --strict
